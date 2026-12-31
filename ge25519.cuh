@@ -31,10 +31,15 @@ __device__ void ge_p3_0(ge_p3 *h) {
     fe_0(h->X); fe_1(h->Y); fe_1(h->Z); fe_0(h->T);
 }
 
+// Operand order matters: fe_mul's second operand takes the 19x
+// pre-multiplication and must be at most 3.3 units (see fe25519.cuh).  T is
+// the widest coordinate a completed point can have -- 4 units after
+// ge_p2_dbl -- so it always goes first.  Widths (dbl / madd and add):
+//     X: 3 / 2     Y: 2 / 2     Z: 2 / 3     T: 4 / 3
 __device__ void ge_p1p1_to_p3(ge_p3 *r, const ge_p1p1 *p) {
-    fe_mul(r->X, p->X, p->T);
+    fe_mul(r->X, p->T, p->X);
     fe_mul(r->Y, p->Y, p->Z);
-    fe_mul(r->Z, p->Z, p->T);
+    fe_mul(r->Z, p->T, p->Z);
     fe_mul(r->T, p->X, p->Y);
 }
 
@@ -79,6 +84,10 @@ __device__ void ge_add(ge_p1p1 *r, const ge_p3 *p, const ge_p3 *q) {
 __device__ void ge_init_base(ge_p3 *B) {
     fe_frombytes(B->X, BASE_POINT_X_BYTES);
     fe_frombytes(B->Y, BASE_POINT_Y_BYTES);
+    // fe_frombytes leaves limbs of up to two units; ge_add forms qY + qX, which
+    // would then be four -- too wide for fe_mul's 19x operand.
+    fe_carry(B->X);
+    fe_carry(B->Y);
     fe_1(B->Z);
     fe_mul(B->T, B->X, B->Y);
 }
@@ -150,17 +159,15 @@ __device__ void ge_cached_from_p3(ge_cached *c, const ge_p3 *p) {
 // total, the known optimum for mixed addition on a = -1 twisted Edwards
 // (madd-2008-hwcd-3).
 //
-// Limb growth, in units of the fe_mul output bound (even limbs < 2^26, odd
-// < 2^25).  fe_mul's int64 accumulator holds 124.5 * 2^52 * (widening of f) *
-// (widening of g), so the product of the two widening factors must stay under
-// ~16.9:
-//     A,B,C   = fe_mul outputs                        -> 1
-//     Y-X     = difference of two 1s                  -> 1
-//     D = 2Z                                          -> 2
-//     E = B-A -> 1     H = B+A -> 2
+// Limb growth, in units of the fe_mul output bound (|even limb| <= 2^25,
+// |odd limb| <= 2^24; see fe25519.cuh):
+//     A,B,C = fe_mul outputs                              -> 1
+//     Y-X, Y+X; the cached constants (canonical, >= 0)    -> 2
+//     D = 2Z                                              -> 2
+//     E = B-A -> 2     H = B+A -> 2
 //     F = D-C -> 3     G = D+C -> 3
-// The four products in ge_p1p1_to_p3 are then E*F (3), H*G (6), F*G (9) and
-// E*H (2).  Worst case 9, so ~2^62.1 of the 2^63 available.
+// ge_p1p1_to_p3 then puts the 19x pre-multiplication on E, G, G and H -- at
+// most 3 units, inside the 3.3 limit -- and the widest product is F*G = 9.
 // -------------------------------------------------------------------------
 __device__ __forceinline__ void ge_madd(ge_p1p1 *r, const ge_p3 *p, const ge_cached *q) {
     fe A, B, C, D, t;

@@ -97,40 +97,70 @@ __device__ void fe_tobytes(uint8_t s[32], const fe h) {
     s[31] = (uint8_t)(t[9] >> 18);
 }
 
+// -------------------------------------------------------------------------
+// Limb bounds.  fe_mul ends with ref10's *rounding* carry chain, so its
+// outputs are centred: |even limb| <= 2^25, |odd limb| <= 2^24 (plus a sliver
+// on limbs 1 and 5).  Call that magnitude one "unit".
+//
+// The 19x and 2x pre-multiplied operands are int32, so every product is one
+// 32x32->64 multiply-add (IMAD.WIDE) instead of a 64x64 multiply.  That needs
+// 19 * |g_i| < 2^31, i.e. fe_mul's second operand, which gets the 19, must be
+// at most 3.3 units.  The first operand may be wider: only 2 * |f_odd| < 2^31
+// is required of it.
+//
+// The int64 accumulators hold 190 * 2^50 * w_f * w_g (w = width in units),
+// which stays below 2^63 for w_f * w_g up to 43.  The widest product in this
+// program is 4 * 3 = 12 (in ge_p2_dbl's completed point).
+// -------------------------------------------------------------------------
+#define FE_CARRY_CHAIN                                                         \
+    int64_t c;                                                                 \
+    c = (h0 + (1LL << 25)) >> 26; h1 += c; h0 -= c << 26;                      \
+    c = (h4 + (1LL << 25)) >> 26; h5 += c; h4 -= c << 26;                      \
+    c = (h1 + (1LL << 24)) >> 25; h2 += c; h1 -= c << 25;                      \
+    c = (h5 + (1LL << 24)) >> 25; h6 += c; h5 -= c << 25;                      \
+    c = (h2 + (1LL << 25)) >> 26; h3 += c; h2 -= c << 26;                      \
+    c = (h6 + (1LL << 25)) >> 26; h7 += c; h6 -= c << 26;                      \
+    c = (h3 + (1LL << 24)) >> 25; h4 += c; h3 -= c << 25;                      \
+    c = (h7 + (1LL << 24)) >> 25; h8 += c; h7 -= c << 25;                      \
+    c = (h4 + (1LL << 25)) >> 26; h5 += c; h4 -= c << 26;                      \
+    c = (h8 + (1LL << 25)) >> 26; h9 += c; h8 -= c << 26;                      \
+    c = (h9 + (1LL << 24)) >> 25; h0 += c * 19; h9 -= c << 25;                 \
+    c = (h0 + (1LL << 25)) >> 26; h1 += c; h0 -= c << 26;                      \
+    h[0]=(int32_t)h0; h[1]=(int32_t)h1; h[2]=(int32_t)h2; h[3]=(int32_t)h3;    \
+    h[4]=(int32_t)h4; h[5]=(int32_t)h5; h[6]=(int32_t)h6; h[7]=(int32_t)h7;    \
+    h[8]=(int32_t)h8; h[9]=(int32_t)h9;
+
+#define M(a, b) ((int64_t)(a) * (b))
+
 __device__ void fe_mul(fe h, const fe f, const fe g) {
     int32_t f0=f[0],f1=f[1],f2=f[2],f3=f[3],f4=f[4],f5=f[5],f6=f[6],f7=f[7],f8=f[8],f9=f[9];
     int32_t g0=g[0],g1=g[1],g2=g[2],g3=g[3],g4=g[4],g5=g[5],g6=g[6],g7=g[7],g8=g[8],g9=g[9];
-    int64_t g1_19=(int64_t)19*g1,g2_19=(int64_t)19*g2,g3_19=(int64_t)19*g3,g4_19=(int64_t)19*g4;
-    int64_t g5_19=(int64_t)19*g5,g6_19=(int64_t)19*g6,g7_19=(int64_t)19*g7,g8_19=(int64_t)19*g8,g9_19=(int64_t)19*g9;
-    int64_t f1_2=(int64_t)2*f1,f3_2=(int64_t)2*f3,f5_2=(int64_t)2*f5,f7_2=(int64_t)2*f7,f9_2=(int64_t)2*f9;
-    int64_t h0=(int64_t)f0*g0+(int64_t)f1_2*g9_19+(int64_t)f2*g8_19+(int64_t)f3_2*g7_19+(int64_t)f4*g6_19+(int64_t)f5_2*g5_19+(int64_t)f6*g4_19+(int64_t)f7_2*g3_19+(int64_t)f8*g2_19+(int64_t)f9_2*g1_19;
-    int64_t h1=(int64_t)f0*g1+(int64_t)f1*g0+(int64_t)f2*g9_19+(int64_t)f3*g8_19+(int64_t)f4*g7_19+(int64_t)f5*g6_19+(int64_t)f6*g5_19+(int64_t)f7*g4_19+(int64_t)f8*g3_19+(int64_t)f9*g2_19;
-    int64_t h2=(int64_t)f0*g2+(int64_t)f1_2*g1+(int64_t)f2*g0+(int64_t)f3_2*g9_19+(int64_t)f4*g8_19+(int64_t)f5_2*g7_19+(int64_t)f6*g6_19+(int64_t)f7_2*g5_19+(int64_t)f8*g4_19+(int64_t)f9_2*g3_19;
-    int64_t h3=(int64_t)f0*g3+(int64_t)f1*g2+(int64_t)f2*g1+(int64_t)f3*g0+(int64_t)f4*g9_19+(int64_t)f5*g8_19+(int64_t)f6*g7_19+(int64_t)f7*g6_19+(int64_t)f8*g5_19+(int64_t)f9*g4_19;
-    int64_t h4=(int64_t)f0*g4+(int64_t)f1_2*g3+(int64_t)f2*g2+(int64_t)f3_2*g1+(int64_t)f4*g0+(int64_t)f5_2*g9_19+(int64_t)f6*g8_19+(int64_t)f7_2*g7_19+(int64_t)f8*g6_19+(int64_t)f9_2*g5_19;
-    int64_t h5=(int64_t)f0*g5+(int64_t)f1*g4+(int64_t)f2*g3+(int64_t)f3*g2+(int64_t)f4*g1+(int64_t)f5*g0+(int64_t)f6*g9_19+(int64_t)f7*g8_19+(int64_t)f8*g7_19+(int64_t)f9*g6_19;
-    int64_t h6=(int64_t)f0*g6+(int64_t)f1_2*g5+(int64_t)f2*g4+(int64_t)f3_2*g3+(int64_t)f4*g2+(int64_t)f5_2*g1+(int64_t)f6*g0+(int64_t)f7_2*g9_19+(int64_t)f8*g8_19+(int64_t)f9_2*g7_19;
-    int64_t h7=(int64_t)f0*g7+(int64_t)f1*g6+(int64_t)f2*g5+(int64_t)f3*g4+(int64_t)f4*g3+(int64_t)f5*g2+(int64_t)f6*g1+(int64_t)f7*g0+(int64_t)f8*g9_19+(int64_t)f9*g8_19;
-    int64_t h8=(int64_t)f0*g8+(int64_t)f1_2*g7+(int64_t)f2*g6+(int64_t)f3_2*g5+(int64_t)f4*g4+(int64_t)f5_2*g3+(int64_t)f6*g2+(int64_t)f7_2*g1+(int64_t)f8*g0+(int64_t)f9_2*g9_19;
-    int64_t h9=(int64_t)f0*g9+(int64_t)f1*g8+(int64_t)f2*g7+(int64_t)f3*g6+(int64_t)f4*g5+(int64_t)f5*g4+(int64_t)f6*g3+(int64_t)f7*g2+(int64_t)f8*g1+(int64_t)f9*g0;
-    int64_t carry;
-    carry=h0>>26; h1+=carry; h0-=carry<<26;
-    carry=h4>>26; h5+=carry; h4-=carry<<26;
-    carry=h1>>25; h2+=carry; h1-=carry<<25;
-    carry=h5>>25; h6+=carry; h5-=carry<<25;
-    carry=h2>>26; h3+=carry; h2-=carry<<26;
-    carry=h6>>26; h7+=carry; h6-=carry<<26;
-    carry=h3>>25; h4+=carry; h3-=carry<<25;
-    carry=h7>>25; h8+=carry; h7-=carry<<25;
-    carry=h4>>26; h5+=carry; h4-=carry<<26;
-    carry=h8>>26; h9+=carry; h8-=carry<<26;
-    carry=h9>>25; h0+=carry*19; h9-=carry<<25;
-    carry=h0>>26; h1+=carry; h0-=carry<<26;
-    h[0]=(int32_t)h0; h[1]=(int32_t)h1; h[2]=(int32_t)h2; h[3]=(int32_t)h3; h[4]=(int32_t)h4;
-    h[5]=(int32_t)h5; h[6]=(int32_t)h6; h[7]=(int32_t)h7; h[8]=(int32_t)h8; h[9]=(int32_t)h9;
+    int32_t g1_19=19*g1,g2_19=19*g2,g3_19=19*g3,g4_19=19*g4,g5_19=19*g5;
+    int32_t g6_19=19*g6,g7_19=19*g7,g8_19=19*g8,g9_19=19*g9;
+    int32_t f1_2=2*f1,f3_2=2*f3,f5_2=2*f5,f7_2=2*f7,f9_2=2*f9;
+    int64_t h0=M(f0,g0)+M(f1_2,g9_19)+M(f2,g8_19)+M(f3_2,g7_19)+M(f4,g6_19)+M(f5_2,g5_19)+M(f6,g4_19)+M(f7_2,g3_19)+M(f8,g2_19)+M(f9_2,g1_19);
+    int64_t h1=M(f0,g1)+M(f1,g0)+M(f2,g9_19)+M(f3,g8_19)+M(f4,g7_19)+M(f5,g6_19)+M(f6,g5_19)+M(f7,g4_19)+M(f8,g3_19)+M(f9,g2_19);
+    int64_t h2=M(f0,g2)+M(f1_2,g1)+M(f2,g0)+M(f3_2,g9_19)+M(f4,g8_19)+M(f5_2,g7_19)+M(f6,g6_19)+M(f7_2,g5_19)+M(f8,g4_19)+M(f9_2,g3_19);
+    int64_t h3=M(f0,g3)+M(f1,g2)+M(f2,g1)+M(f3,g0)+M(f4,g9_19)+M(f5,g8_19)+M(f6,g7_19)+M(f7,g6_19)+M(f8,g5_19)+M(f9,g4_19);
+    int64_t h4=M(f0,g4)+M(f1_2,g3)+M(f2,g2)+M(f3_2,g1)+M(f4,g0)+M(f5_2,g9_19)+M(f6,g8_19)+M(f7_2,g7_19)+M(f8,g6_19)+M(f9_2,g5_19);
+    int64_t h5=M(f0,g5)+M(f1,g4)+M(f2,g3)+M(f3,g2)+M(f4,g1)+M(f5,g0)+M(f6,g9_19)+M(f7,g8_19)+M(f8,g7_19)+M(f9,g6_19);
+    int64_t h6=M(f0,g6)+M(f1_2,g5)+M(f2,g4)+M(f3_2,g3)+M(f4,g2)+M(f5_2,g1)+M(f6,g0)+M(f7_2,g9_19)+M(f8,g8_19)+M(f9_2,g7_19);
+    int64_t h7=M(f0,g7)+M(f1,g6)+M(f2,g5)+M(f3,g4)+M(f4,g3)+M(f5,g2)+M(f6,g1)+M(f7,g0)+M(f8,g9_19)+M(f9,g8_19);
+    int64_t h8=M(f0,g8)+M(f1_2,g7)+M(f2,g6)+M(f3_2,g5)+M(f4,g4)+M(f5_2,g3)+M(f6,g2)+M(f7_2,g1)+M(f8,g0)+M(f9_2,g9_19);
+    int64_t h9=M(f0,g9)+M(f1,g8)+M(f2,g7)+M(f3,g6)+M(f4,g5)+M(f5,g4)+M(f6,g3)+M(f7,g2)+M(f8,g1)+M(f9,g0);
+    FE_CARRY_CHAIN
 }
 
 __device__ void fe_sq(fe h, const fe f) { fe_mul(h, f, f); }
+
+#undef M
+
+// Bring any small-limbed element (e.g. straight from fe_frombytes, which gives
+// up to two units) back to one unit.
+__device__ void fe_carry(fe h) {
+    int64_t h0=h[0],h1=h[1],h2=h[2],h3=h[3],h4=h[4],h5=h[5],h6=h[6],h7=h[7],h8=h[8],h9=h[9];
+    FE_CARRY_CHAIN
+}
 
 __device__ void fe_sq2(fe h, const fe f) {
     fe_sq(h, f);
