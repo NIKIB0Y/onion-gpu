@@ -153,13 +153,3 @@ __device__ void ge_aff_from_p3(ge_aff *a, const ge_p3 *p) {
     load_d(d);
     fe_mul(a->dt, t, d);
 }
-
-// 1 - k and 1 + k: the two denominators of a paired addition.
-__device__ __forceinline__ void fe_1_minus(fe h, const fe k) {
-    h[0] = 1 - k[0];
-    for (int i = 1; i < 10; i++) h[i] = -k[i];
-}
-__device__ __forceinline__ void fe_1_plus(fe h, const fe k) {
-    h[0] = 1 + k[0];
-    for (int i = 1; i < 10; i++) h[i] = k[i];
-}

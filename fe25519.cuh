@@ -271,39 +271,3 @@ __device__ void fe_cmov(fe f, const fe g, uint32_t b) {
         f[i] ^= x;
     }
 }
-
-// -------------------------------------------------------------------------
-// Low 8 bytes of the canonical encoding, packed big-endian (byte 0 in the
-// most significant position).
-//
-// The v3 onion address is base32 of (pubkey || checksum || version) taken
-// MSB-first over the byte stream, so address character i occupies bit
-// positions [5i, 5i+5) of this word: character 0 is v >> 59.  That makes a
-// prefix test on up to 12 characters a single masked 64-bit compare, with no
-// base32 encoding in the hot loop.
-//
-// Only limbs 0..2 of the reduction are needed, but q depends on all ten.
-// -------------------------------------------------------------------------
-__device__ __forceinline__ uint64_t fe_low8_be(const fe h) {
-    int32_t q = (19*h[9] + (1<<24)) >> 25;
-    q = (h[0] + q) >> 26; q = (h[1] + q) >> 25; q = (h[2] + q) >> 26; q = (h[3] + q) >> 25;
-    q = (h[4] + q) >> 26; q = (h[5] + q) >> 25; q = (h[6] + q) >> 26; q = (h[7] + q) >> 25;
-    q = (h[8] + q) >> 26; q = (h[9] + q) >> 25;
-
-    int32_t t0 = h[0] + 19*q;
-    int32_t carry = t0 >> 26; int32_t t1 = h[1] + carry; t0 &= 0x3ffffff;
-    carry = t1 >> 25;        int32_t t2 = h[2] + carry; t1 &= 0x1ffffff;
-
-    uint32_t s0 = (uint32_t)(t0)       & 0xff;
-    uint32_t s1 = (uint32_t)(t0 >> 8)  & 0xff;
-    uint32_t s2 = (uint32_t)(t0 >> 16) & 0xff;
-    uint32_t s3 = (uint32_t)((t0 >> 24) | (t1 << 2)) & 0xff;
-    uint32_t s4 = (uint32_t)(t1 >> 6)  & 0xff;
-    uint32_t s5 = (uint32_t)(t1 >> 14) & 0xff;
-    uint32_t s6 = (uint32_t)((t1 >> 22) | (t2 << 3)) & 0xff;
-    uint32_t s7 = (uint32_t)(t2 >> 5)  & 0xff;
-
-    return ((uint64_t)s0 << 56) | ((uint64_t)s1 << 48) | ((uint64_t)s2 << 40) |
-           ((uint64_t)s3 << 32) | ((uint64_t)s4 << 24) | ((uint64_t)s5 << 16) |
-           ((uint64_t)s6 <<  8) | ((uint64_t)s7);
-}

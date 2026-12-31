@@ -13,7 +13,7 @@ CFLAGS   = -O3 -arch=$(ARCH) -Xcompiler "-O3" --ptxas-options=-v -I.
 
 TARGET   = onion-gpu
 SRCS     = main.cu
-HDRS     = sha512.cuh sha3_256.cuh fe25519.cuh ge25519.cuh
+HDRS     = sha512.cuh sha3_256.cuh fe25519.cuh fe25519_32.cuh ge25519.cuh
 
 all: $(TARGET)
 

@@ -61,6 +61,7 @@ static double secs(clk::time_point a, clk::time_point b) {
 #include "sha3_256.cuh"
 #include "fe25519.cuh"
 #include "ge25519.cuh"
+#include "fe25519_32.cuh"
 
 #ifndef THREADS_PER_BLOCK
 #define THREADS_PER_BLOCK 128
@@ -115,8 +116,11 @@ __constant__ char      c_prefix[64];
 // The offset table, built once at startup:
 //     tab[i]        = 8(i+1) * B   for i < GROUP_NP
 //     tab[GROUP_NP] = 8 * KEYS_PER_GROUP * B, from one group's centre to the next
-// Multiples of 8 so every scalar the search visits stays clamped.
-__global__ void init_table_kernel(ge_aff *tab) {
+// Multiples of 8 so every scalar the search visits stays clamped.  Stored in
+// the radix-2^32 form the search loop works in.
+typedef struct { fe32 x, y, dt; } ge_aff32;
+
+__global__ void init_table_kernel(ge_aff32 *tab) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i > GROUP_NP) return;
     uint32_t m = 8u * (i < GROUP_NP ? (uint32_t)(i + 1) : (uint32_t)KEYS_PER_GROUP);
@@ -124,7 +128,11 @@ __global__ void init_table_kernel(ge_aff *tab) {
     for (int b = 0; b < 4; b++) sc[b] = (uint8_t)(m >> (8*b));
     ge_p3 P;
     ge_scalarmult_base(&P, sc);
-    ge_aff_from_p3(&tab[i], &P);
+    ge_aff a;
+    ge_aff_from_p3(&a, &P);
+    fe32_from_fe(tab[i].x, a.x);
+    fe32_from_fe(tab[i].y, a.y);
+    fe32_from_fe(tab[i].dt, a.dt);
 }
 
 // -------------------------------------------------------------------------
@@ -214,7 +222,7 @@ struct Shared {
 //
 // Montgomery's trick, fused into the forward pass: store W_j = num_j *
 // prefix_{j-1}; walking back, y_j = W_j * inv and inv *= den_j.  Each pair
-// stores W+, W- and k (both denominators are rebuilt from k): 60 bytes of
+// stores W+, W- and k (both denominators are rebuilt from k): 48 bytes of
 // local memory per key.  The step to the next centre, C + tab[GROUP_NP], rides
 // along as two more quotients (it needs x as well).
 //
@@ -224,71 +232,81 @@ struct Shared {
 // search kernel and the differential self-test run the same arithmetic.
 // -------------------------------------------------------------------------
 template <typename Sink>
-__device__ __forceinline__ void run_group(fe xc, fe yc, uint32_t cidx,
-                                          fe *Wp, fe *Wm, fe *Ks,
-                                          const ge_aff * __restrict__ tab,
+__device__ __forceinline__ void run_group(fe32 xc, fe32 yc, uint32_t cidx,
+                                          fe32 *Wp, fe32 *Wm, fe32 *Ks,
+                                          const ge_aff32 * __restrict__ tab,
                                           Sink sink) {
-    fe c, prefix, u, v, n, t;
-    fe_mul(c, xc, yc);
-    fe_1(prefix);
+    fe32 c, prefix, u, v, n, t;
+    fe32_mul(c, xc, yc);
+    prefix[0] = 1;
+    for (int i = 1; i < 8; i++) prefix[i] = 0;
 
     // #pragma unroll 1 keeps i a runtime index so Wp/Wm/Ks stay in local
     // memory instead of consuming registers.
     #pragma unroll 1
     for (int i = 0; i < GROUP_NP; i++) {
-        const ge_aff *q = &tab[i];
-        fe_mul(u, yc, q->y);
-        fe_mul(v, xc, q->x);
-        fe_mul(Ks[i], c, q->dt);
-        fe_add(n, u, v);  fe_mul(Wp[i], n, prefix);
-        fe_1_minus(t, Ks[i]); fe_mul(prefix, prefix, t);
-        fe_sub(n, u, v);  fe_mul(Wm[i], n, prefix);
-        fe_1_plus(t, Ks[i]);  fe_mul(prefix, prefix, t);
+        const ge_aff32 *q = &tab[i];
+        fe32_mul(u, yc, q->y);
+        fe32_mul(v, xc, q->x);
+        fe32_mul(Ks[i], c, q->dt);
+        fe32_add(n, u, v);  fe32_mul(Wp[i], n, prefix);
+        fe32_1_minus(t, Ks[i]); fe32_mul(prefix, prefix, t);
+        fe32_sub(n, u, v);  fe32_mul(Wm[i], n, prefix);
+        fe32_1_plus(t, Ks[i]);  fe32_mul(prefix, prefix, t);
     }
 
     // Next centre: x = (xc*ya + yc*xa)/(1 + k), y = (yc*ya + xc*xa)/(1 - k).
-    const ge_aff *a = &tab[GROUP_NP];
-    fe ka, Wy, Wx;
-    fe_mul(u, yc, a->y);
-    fe_mul(v, xc, a->x);
-    fe_mul(ka, c, a->dt);
-    fe_add(n, u, v);  fe_mul(Wy, n, prefix);
-    fe_1_minus(t, ka); fe_mul(prefix, prefix, t);
-    fe_mul(u, xc, a->y);
-    fe_mul(v, yc, a->x);
-    fe_add(n, u, v);  fe_mul(Wx, n, prefix);
-    fe_1_plus(t, ka);  fe_mul(prefix, prefix, t);
+    const ge_aff32 *a = &tab[GROUP_NP];
+    fe32 ka, Wy, Wx;
+    fe32_mul(u, yc, a->y);
+    fe32_mul(v, xc, a->x);
+    fe32_mul(ka, c, a->dt);
+    fe32_add(n, u, v);  fe32_mul(Wy, n, prefix);
+    fe32_1_minus(t, ka); fe32_mul(prefix, prefix, t);
+    fe32_mul(u, xc, a->y);
+    fe32_mul(v, yc, a->x);
+    fe32_add(n, u, v);  fe32_mul(Wx, n, prefix);
+    fe32_1_plus(t, ka);  fe32_mul(prefix, prefix, t);
 
-    fe inv;
-    fe_invert(inv, prefix);
+    // The one inversion per group runs in the 10-limb arithmetic.
+    fe32 inv;
+    {
+        fe z, zi;
+        fe_from_fe32(z, prefix);
+        fe_invert(zi, z);
+        fe32_from_fe(inv, zi);
+    }
 
     sink(cidx, yc);                        // the centre, before it is replaced
 
-    fe_mul(xc, Wx, inv);
-    fe_1_plus(t, ka);  fe_mul(inv, inv, t);
-    fe_mul(yc, Wy, inv);
-    fe_1_minus(t, ka); fe_mul(inv, inv, t);
+    fe32_mul(xc, Wx, inv);
+    fe32_1_plus(t, ka);  fe32_mul(inv, inv, t);
+    fe32_mul(yc, Wy, inv);
+    fe32_1_minus(t, ka); fe32_mul(inv, inv, t);
 
     #pragma unroll 1
     for (int i = GROUP_NP - 1; i >= 0; i--) {
-        fe y;
-        fe_mul(y, Wm[i], inv);
+        fe32 y;
+        fe32_mul(y, Wm[i], inv);
         sink(cidx - (uint32_t)(i + 1), y);
-        fe_1_plus(t, Ks[i]);  fe_mul(inv, inv, t);
-        fe_mul(y, Wp[i], inv);
+        fe32_1_plus(t, Ks[i]);  fe32_mul(inv, inv, t);
+        fe32_mul(y, Wp[i], inv);
         sink(cidx + (uint32_t)(i + 1), y);
-        fe_1_minus(t, Ks[i]); fe_mul(inv, inv, t);
+        fe32_1_minus(t, Ks[i]); fe32_mul(inv, inv, t);
     }
 }
 
 // The first centre of a thread is sc + 8*GROUP_NP, so that every key index
 // idx = cidx + offset is non-negative and the key's scalar is sc + 8*idx.
-__device__ void first_centre(fe xc, fe yc, const uint8_t sc[32]) {
+__device__ void first_centre(fe32 xc, fe32 yc, const uint8_t sc[32]) {
     uint8_t s0[32];
     scalar_add_small(s0, sc, 8u * GROUP_NP);
     ge_p3 P;
     ge_scalarmult_base(&P, s0);
-    ge_p3_to_affine(xc, yc, &P);
+    fe x, y;
+    ge_p3_to_affine(x, y, &P);
+    fe32_from_fe(xc, x);
+    fe32_from_fe(yc, y);
 }
 
 // -------------------------------------------------------------------------
@@ -301,7 +319,7 @@ __device__ void first_centre(fe xc, fe yc, const uint8_t sc[32]) {
 // -------------------------------------------------------------------------
 __device__ __noinline__ void handle_candidate(
         const uint8_t sc[32], const uint8_t noncebase[32], uint32_t idx,
-        const fe y, int plen, Result *results, Shared *sh)
+        const fe32 y, int plen, Result *results, Shared *sh)
 {
     uint8_t fsc[32];
     scalar_add_small(fsc, sc, 8u * idx);
@@ -313,7 +331,7 @@ __device__ __noinline__ void handle_candidate(
     ge_p3_tobytes(pub, &R);
 
     uint8_t ybytes[32];
-    fe_tobytes(ybytes, y);
+    fe32_tobytes(ybytes, y);
     bool ok = ((pub[31] & 0x7f) == ybytes[31]);
     for (int i = 0; i < 31; i++) if (pub[i] != ybytes[i]) ok = false;
     if (!ok) { atomicExch(&sh->fault, 1u); return; }
@@ -358,7 +376,7 @@ __global__ void vanity_kernel(int plen, uint64_t target, uint64_t mask,
                               Shared * __restrict__ sh,
                               unsigned int stop_at,
                               unsigned long long * __restrict__ counter,
-                              const ge_aff * __restrict__ tab)
+                              const ge_aff32 * __restrict__ tab)
 {
     const int gtid = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -380,10 +398,10 @@ __global__ void vanity_kernel(int plen, uint64_t target, uint64_t mask,
     uint8_t sc[32];
     clamp_scalar(sc, h64);
 
-    fe xc, yc;
+    fe32 xc, yc;
     first_centre(xc, yc, sc);
 
-    fe Wp[GROUP_NP], Wm[GROUP_NP], Ks[GROUP_NP];
+    fe32 Wp[GROUP_NP], Wm[GROUP_NP], Ks[GROUP_NP];
     unsigned long long local_count = 0;
 
     for (int g = 0; g < GROUPS; g++) {
@@ -393,8 +411,8 @@ __global__ void vanity_kernel(int plen, uint64_t target, uint64_t mask,
 
         run_group(xc, yc, (uint32_t)(g * KEYS_PER_GROUP + GROUP_NP),
                   Wp, Wm, Ks, tab,
-            [&] (uint32_t idx, const fe y) {
-                if ((fe_low8_be(y) & mask) == target)
+            [&] (uint32_t idx, const fe32 y) {
+                if ((fe32_low8(y) & mask) == target)
                     handle_candidate(sc, h64 + 32, idx, y, plen, results, sh);
             });
 
@@ -433,36 +451,36 @@ __global__ void selftest_kernel(uint8_t *out_pubkey, uint8_t *out_sha512, uint8_
 }
 
 // Differential test, producer: run the real group machinery for one scalar and
-// emit every affine y, plus a check that fe_low8_be agrees with fe_tobytes.
+// emit every affine y, plus a check that fe32_low8 agrees with fe32_tobytes.
 //
 // Three groups, because the search chains many of them and the centre has to
 // step correctly from one to the next -- twice, so that a wrong x after the
 // first step shows up in the third group's y.
 #define CHAINTEST_GROUPS 3
 #define CHAINTEST_KEYS   (CHAINTEST_GROUPS * KEYS_PER_GROUP)
-__global__ void chaintest_produce_kernel(const uint8_t *sc, const ge_aff *tab,
+__global__ void chaintest_produce_kernel(const uint8_t *sc, const ge_aff32 *tab,
                                          uint8_t *out_y, unsigned int *bad) {
     if (threadIdx.x || blockIdx.x) return;
 
     uint8_t s[32];
     for (int i = 0; i < 32; i++) s[i] = sc[i];
 
-    fe xc, yc;
+    fe32 xc, yc;
     first_centre(xc, yc, s);
 
-    fe Wp[GROUP_NP], Wm[GROUP_NP], Ks[GROUP_NP];
+    fe32 Wp[GROUP_NP], Wm[GROUP_NP], Ks[GROUP_NP];
     for (int g = 0; g < CHAINTEST_GROUPS; g++) {
         run_group(xc, yc, (uint32_t)(g * KEYS_PER_GROUP + GROUP_NP),
                   Wp, Wm, Ks, tab,
-            [&] (uint32_t idx, const fe y) {
+            [&] (uint32_t idx, const fe32 y) {
                 if (idx >= CHAINTEST_KEYS) { atomicExch(bad, 3u); return; }
                 uint8_t bb[32];
-                fe_tobytes(bb, y);
+                fe32_tobytes(bb, y);
                 for (int i = 0; i < 32; i++) out_y[idx*32 + i] = bb[i];
 
                 uint64_t v = 0;
-                for (int i = 0; i < 8; i++) v = (v << 8) | bb[i];
-                if (v != fe_low8_be(y)) atomicExch(bad, 2u);
+                for (int i = 7; i >= 0; i--) v = (v << 8) | bb[i];
+                if (v != fe32_low8(y)) atomicExch(bad, 2u);
             });
     }
 }
@@ -790,6 +808,18 @@ int main(int argc, char **argv) {
         }
     }
 
+    // The kernel compares little-endian words (see fe32_low8); target and
+    // mask were built for the big-endian packing, so swap them once here.
+    {
+        uint64_t t = 0, m = 0;
+        for (int i = 0; i < 8; i++) {
+            t = (t << 8) | ((target >> (8*i)) & 0xff);
+            m = (m << 8) | ((mask   >> (8*i)) & 0xff);
+        }
+        target = t;
+        mask   = m;
+    }
+
     const double expected = pow(32.0, (double)plen);
     char tb[64];
     printf("Prefix: %s   expected attempts: %.3g\n", prefix, expected);
@@ -842,8 +872,8 @@ int main(int argc, char **argv) {
     }
 
     // ---- offset table: 8i*B for the paired additions, plus the centre step
-    ge_aff *d_tab = NULL;
-    CUDA_CHECK(cudaMalloc(&d_tab, sizeof(ge_aff) * (GROUP_NP + 1)));
+    ge_aff32 *d_tab = NULL;
+    CUDA_CHECK(cudaMalloc(&d_tab, sizeof(ge_aff32) * (GROUP_NP + 1)));
     init_table_kernel<<<(GROUP_NP + 1 + 127) / 128, 128>>>(d_tab);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -883,7 +913,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (h_bad == 2) {
-            fprintf(stderr, "Self-test FAILED: fe_low8_be disagrees with fe_tobytes.\n");
+            fprintf(stderr, "Self-test FAILED: fe32_low8 disagrees with fe32_tobytes.\n");
             return 1;
         }
         if (h_bad == 3) {
