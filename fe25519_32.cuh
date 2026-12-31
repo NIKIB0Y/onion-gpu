@@ -5,12 +5,12 @@
 // -------------------------------------------------------------------------
 // GF(2^255-19) in radix 2^32: eight 32-bit limbs, little-endian, with the
 // carries on the hardware carry flag (PTX add.cc / madc chains).  Used by the
-// search loop.  Scalar multiplication, the per-group inversion and the
+// search loop and its per-group inversion.  Scalar multiplication and the
 // candidate path keep the 10-limb arithmetic of fe25519.cuh, so the self-test
 // and the candidate re-derivation check one implementation against the other.
 //
-// Values are weakly reduced: any value below 2^256.  fe32_mul returns values
-// below 2^255 + 1501, which fe32_low8 relies on.  The carry flag
+// Values are weakly reduced: any value below 2^256.  fe32_mul and fe32_sq
+// return values below 2^255 + 1501, which fe32_low8 relies on.  The carry flag
 // does not survive between asm statements, so every carry chain is a single
 // statement.
 // -------------------------------------------------------------------------
@@ -120,7 +120,6 @@ __device__ __forceinline__ void fe32_reduce512(fe32 h, uint32_t t[16]) {
     for (int i = 0; i < 8; i++) h[i] = t[i];
 }
 
-
 // h = f * g mod p, h < 2^255 + 1501.  Inputs: any values below 2^256.
 //
 // Product.  f[j] * g[i] lands at word i+j.  Products with i+j even go to E,
@@ -150,6 +149,203 @@ __device__ __forceinline__ void fe32_mul(fe32 h, const fe32 f, const fe32 g) {
     uint32_t t[16];
     fe32_combine(t, E, O);
     fe32_reduce512(h, t);
+}
+
+// h = f^2 mod p, h < 2^255 + 1501.  Input: any value below 2^256.
+//
+// A square needs each cross product f[i]*f[j] (i < j) once, doubled, plus the
+// eight f[i]^2: 36 products instead of 64.  The cross products use the same
+// even/odd split as fe32_mul (thirteen chains of one to four products; each
+// final carry lands in a word holding at most one earlier carry), the doubling
+// is a funnel shift with no carries at all (the cross sum is below 2^511), and
+// the squares add in one chain, f[i]^2 at the aligned pair (2i, 2i+1).
+__device__ __forceinline__ void fe32_sq(fe32 h, const fe32 f) {
+    uint32_t E[17], O[17];
+    #pragma unroll
+    for (int i = 0; i < 17; i++) { E[i] = 0; O[i] = 0; }
+    const uint32_t *a = f;
+
+    // row 0: a[0] * a[2, 4, 6] -> E[2..7], carry into E[8]
+    asm("mad.lo.cc.u32  %0, %7, %10, %0;\n\t"
+        "madc.hi.cc.u32 %1, %7, %10, %1;\n\t"
+        "madc.lo.cc.u32 %2, %8, %10, %2;\n\t"
+        "madc.hi.cc.u32 %3, %8, %10, %3;\n\t"
+        "madc.lo.cc.u32 %4, %9, %10, %4;\n\t"
+        "madc.hi.cc.u32 %5, %9, %10, %5;\n\t"
+        "addc.u32       %6, %6, 0;"
+        : "+r"(E[2]), "+r"(E[3]), "+r"(E[4]), "+r"(E[5]), "+r"(E[6]), "+r"(E[7]), "+r"(E[8])
+        : "r"(a[2]), "r"(a[4]), "r"(a[6]), "r"(a[0]));
+    // row 0: a[0] * a[1, 3, 5, 7] -> O[0..7], carry into O[8]
+    asm("mad.lo.cc.u32  %0, %9, %13, %0;\n\t"
+        "madc.hi.cc.u32 %1, %9, %13, %1;\n\t"
+        "madc.lo.cc.u32 %2, %10, %13, %2;\n\t"
+        "madc.hi.cc.u32 %3, %10, %13, %3;\n\t"
+        "madc.lo.cc.u32 %4, %11, %13, %4;\n\t"
+        "madc.hi.cc.u32 %5, %11, %13, %5;\n\t"
+        "madc.lo.cc.u32 %6, %12, %13, %6;\n\t"
+        "madc.hi.cc.u32 %7, %12, %13, %7;\n\t"
+        "addc.u32       %8, %8, 0;"
+        : "+r"(O[0]), "+r"(O[1]), "+r"(O[2]), "+r"(O[3]), "+r"(O[4]), "+r"(O[5]), "+r"(O[6]), "+r"(O[7]), "+r"(O[8])
+        : "r"(a[1]), "r"(a[3]), "r"(a[5]), "r"(a[7]), "r"(a[0]));
+    // row 1: a[1] * a[3, 5, 7] -> E[4..9], carry into E[10]
+    asm("mad.lo.cc.u32  %0, %7, %10, %0;\n\t"
+        "madc.hi.cc.u32 %1, %7, %10, %1;\n\t"
+        "madc.lo.cc.u32 %2, %8, %10, %2;\n\t"
+        "madc.hi.cc.u32 %3, %8, %10, %3;\n\t"
+        "madc.lo.cc.u32 %4, %9, %10, %4;\n\t"
+        "madc.hi.cc.u32 %5, %9, %10, %5;\n\t"
+        "addc.u32       %6, %6, 0;"
+        : "+r"(E[4]), "+r"(E[5]), "+r"(E[6]), "+r"(E[7]), "+r"(E[8]), "+r"(E[9]), "+r"(E[10])
+        : "r"(a[3]), "r"(a[5]), "r"(a[7]), "r"(a[1]));
+    // row 1: a[1] * a[2, 4, 6] -> O[2..7], carry into O[8]
+    asm("mad.lo.cc.u32  %0, %7, %10, %0;\n\t"
+        "madc.hi.cc.u32 %1, %7, %10, %1;\n\t"
+        "madc.lo.cc.u32 %2, %8, %10, %2;\n\t"
+        "madc.hi.cc.u32 %3, %8, %10, %3;\n\t"
+        "madc.lo.cc.u32 %4, %9, %10, %4;\n\t"
+        "madc.hi.cc.u32 %5, %9, %10, %5;\n\t"
+        "addc.u32       %6, %6, 0;"
+        : "+r"(O[2]), "+r"(O[3]), "+r"(O[4]), "+r"(O[5]), "+r"(O[6]), "+r"(O[7]), "+r"(O[8])
+        : "r"(a[2]), "r"(a[4]), "r"(a[6]), "r"(a[1]));
+    // row 2: a[2] * a[4, 6] -> E[6..9], carry into E[10]
+    asm("mad.lo.cc.u32  %0, %5, %7, %0;\n\t"
+        "madc.hi.cc.u32 %1, %5, %7, %1;\n\t"
+        "madc.lo.cc.u32 %2, %6, %7, %2;\n\t"
+        "madc.hi.cc.u32 %3, %6, %7, %3;\n\t"
+        "addc.u32       %4, %4, 0;"
+        : "+r"(E[6]), "+r"(E[7]), "+r"(E[8]), "+r"(E[9]), "+r"(E[10])
+        : "r"(a[4]), "r"(a[6]), "r"(a[2]));
+    // row 2: a[2] * a[3, 5, 7] -> O[4..9], carry into O[10]
+    asm("mad.lo.cc.u32  %0, %7, %10, %0;\n\t"
+        "madc.hi.cc.u32 %1, %7, %10, %1;\n\t"
+        "madc.lo.cc.u32 %2, %8, %10, %2;\n\t"
+        "madc.hi.cc.u32 %3, %8, %10, %3;\n\t"
+        "madc.lo.cc.u32 %4, %9, %10, %4;\n\t"
+        "madc.hi.cc.u32 %5, %9, %10, %5;\n\t"
+        "addc.u32       %6, %6, 0;"
+        : "+r"(O[4]), "+r"(O[5]), "+r"(O[6]), "+r"(O[7]), "+r"(O[8]), "+r"(O[9]), "+r"(O[10])
+        : "r"(a[3]), "r"(a[5]), "r"(a[7]), "r"(a[2]));
+    // row 3: a[3] * a[5, 7] -> E[8..11], carry into E[12]
+    asm("mad.lo.cc.u32  %0, %5, %7, %0;\n\t"
+        "madc.hi.cc.u32 %1, %5, %7, %1;\n\t"
+        "madc.lo.cc.u32 %2, %6, %7, %2;\n\t"
+        "madc.hi.cc.u32 %3, %6, %7, %3;\n\t"
+        "addc.u32       %4, %4, 0;"
+        : "+r"(E[8]), "+r"(E[9]), "+r"(E[10]), "+r"(E[11]), "+r"(E[12])
+        : "r"(a[5]), "r"(a[7]), "r"(a[3]));
+    // row 3: a[3] * a[4, 6] -> O[6..9], carry into O[10]
+    asm("mad.lo.cc.u32  %0, %5, %7, %0;\n\t"
+        "madc.hi.cc.u32 %1, %5, %7, %1;\n\t"
+        "madc.lo.cc.u32 %2, %6, %7, %2;\n\t"
+        "madc.hi.cc.u32 %3, %6, %7, %3;\n\t"
+        "addc.u32       %4, %4, 0;"
+        : "+r"(O[6]), "+r"(O[7]), "+r"(O[8]), "+r"(O[9]), "+r"(O[10])
+        : "r"(a[4]), "r"(a[6]), "r"(a[3]));
+    // row 4: a[4] * a[6] -> E[10..11], carry into E[12]
+    asm("mad.lo.cc.u32  %0, %3, %4, %0;\n\t"
+        "madc.hi.cc.u32 %1, %3, %4, %1;\n\t"
+        "addc.u32       %2, %2, 0;"
+        : "+r"(E[10]), "+r"(E[11]), "+r"(E[12])
+        : "r"(a[6]), "r"(a[4]));
+    // row 4: a[4] * a[5, 7] -> O[8..11], carry into O[12]
+    asm("mad.lo.cc.u32  %0, %5, %7, %0;\n\t"
+        "madc.hi.cc.u32 %1, %5, %7, %1;\n\t"
+        "madc.lo.cc.u32 %2, %6, %7, %2;\n\t"
+        "madc.hi.cc.u32 %3, %6, %7, %3;\n\t"
+        "addc.u32       %4, %4, 0;"
+        : "+r"(O[8]), "+r"(O[9]), "+r"(O[10]), "+r"(O[11]), "+r"(O[12])
+        : "r"(a[5]), "r"(a[7]), "r"(a[4]));
+    // row 5: a[5] * a[7] -> E[12..13], carry into E[14]
+    asm("mad.lo.cc.u32  %0, %3, %4, %0;\n\t"
+        "madc.hi.cc.u32 %1, %3, %4, %1;\n\t"
+        "addc.u32       %2, %2, 0;"
+        : "+r"(E[12]), "+r"(E[13]), "+r"(E[14])
+        : "r"(a[7]), "r"(a[5]));
+    // row 5: a[5] * a[6] -> O[10..11], carry into O[12]
+    asm("mad.lo.cc.u32  %0, %3, %4, %0;\n\t"
+        "madc.hi.cc.u32 %1, %3, %4, %1;\n\t"
+        "addc.u32       %2, %2, 0;"
+        : "+r"(O[10]), "+r"(O[11]), "+r"(O[12])
+        : "r"(a[6]), "r"(a[5]));
+    // row 6: a[6] * a[7] -> O[12..13], carry into O[14]
+    asm("mad.lo.cc.u32  %0, %3, %4, %0;\n\t"
+        "madc.hi.cc.u32 %1, %3, %4, %1;\n\t"
+        "addc.u32       %2, %2, 0;"
+        : "+r"(O[12]), "+r"(O[13]), "+r"(O[14])
+        : "r"(a[7]), "r"(a[6]));
+
+    uint32_t x[16], t[16];
+    fe32_combine(x, E, O);
+    t[0] = x[0] << 1;
+    #pragma unroll
+    for (int k = 1; k < 16; k++) t[k] = __funnelshift_l(x[k-1], x[k], 1);
+
+    asm("mad.lo.cc.u32  %0,  %16, %16, %0;\n\t"
+        "madc.hi.cc.u32 %1,  %16, %16, %1;\n\t"
+        "madc.lo.cc.u32 %2,  %17, %17, %2;\n\t"
+        "madc.hi.cc.u32 %3,  %17, %17, %3;\n\t"
+        "madc.lo.cc.u32 %4,  %18, %18, %4;\n\t"
+        "madc.hi.cc.u32 %5,  %18, %18, %5;\n\t"
+        "madc.lo.cc.u32 %6,  %19, %19, %6;\n\t"
+        "madc.hi.cc.u32 %7,  %19, %19, %7;\n\t"
+        "madc.lo.cc.u32 %8,  %20, %20, %8;\n\t"
+        "madc.hi.cc.u32 %9,  %20, %20, %9;\n\t"
+        "madc.lo.cc.u32 %10, %21, %21, %10;\n\t"
+        "madc.hi.cc.u32 %11, %21, %21, %11;\n\t"
+        "madc.lo.cc.u32 %12, %22, %22, %12;\n\t"
+        "madc.hi.cc.u32 %13, %22, %22, %13;\n\t"
+        "madc.lo.cc.u32 %14, %23, %23, %14;\n\t"
+        "madc.hi.u32    %15, %23, %23, %15;"
+        : "+r"(t[0]), "+r"(t[1]), "+r"(t[2]), "+r"(t[3]),
+          "+r"(t[4]), "+r"(t[5]), "+r"(t[6]), "+r"(t[7]),
+          "+r"(t[8]), "+r"(t[9]), "+r"(t[10]), "+r"(t[11]),
+          "+r"(t[12]), "+r"(t[13]), "+r"(t[14]), "+r"(t[15])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(a[4]), "r"(a[5]), "r"(a[6]), "r"(a[7]));
+    fe32_reduce512(h, t);
+}
+
+// out = 1/z = z^(p-2): ref10's addition chain (254 squarings, 11 multiplies),
+// in radix 2^32.  Once per group, so not inlined.
+__device__ __noinline__ void fe32_invert(fe32 out, const fe32 z) {
+    fe32 t0, t1, t2, t3;
+    fe32_sq(t0, z);
+    fe32_sq(t1, t0); fe32_sq(t1, t1);
+    fe32_mul(t1, z, t1);
+    fe32_mul(t0, t0, t1);
+    fe32_sq(t2, t0); fe32_mul(t1, t1, t2);
+    fe32_sq(t2, t1);
+    #pragma unroll 1
+    for (int i = 1; i < 5; i++) fe32_sq(t2, t2);
+    fe32_mul(t1, t2, t1);
+    fe32_sq(t2, t1);
+    #pragma unroll 1
+    for (int i = 1; i < 10; i++) fe32_sq(t2, t2);
+    fe32_mul(t2, t2, t1);
+    fe32_sq(t3, t2);
+    #pragma unroll 1
+    for (int i = 1; i < 20; i++) fe32_sq(t3, t3);
+    fe32_mul(t2, t3, t2);
+    fe32_sq(t2, t2);
+    #pragma unroll 1
+    for (int i = 1; i < 10; i++) fe32_sq(t2, t2);
+    fe32_mul(t1, t2, t1);
+    fe32_sq(t2, t1);
+    #pragma unroll 1
+    for (int i = 1; i < 50; i++) fe32_sq(t2, t2);
+    fe32_mul(t2, t2, t1);
+    fe32_sq(t3, t2);
+    #pragma unroll 1
+    for (int i = 1; i < 100; i++) fe32_sq(t3, t3);
+    fe32_mul(t2, t3, t2);
+    fe32_sq(t2, t2);
+    #pragma unroll 1
+    for (int i = 1; i < 50; i++) fe32_sq(t2, t2);
+    fe32_mul(t1, t2, t1);
+    fe32_sq(t1, t1);
+    #pragma unroll 1
+    for (int i = 1; i < 5; i++) fe32_sq(t1, t1);
+    fe32_mul(out, t1, t0);
 }
 
 // h = f + g mod p, h < 2^256.  Requires f + g < 2^257 - 38, which holds for
@@ -266,17 +462,12 @@ __device__ void fe32_tobytes(uint8_t s[32], const fe32 f) {
     }
 }
 
-// Conversions to and from the 10-limb form, through the canonical encoding.
-// Once per table entry, per thread start and per group inversion.
+// From the 10-limb form, through the canonical encoding.  Once per table
+// entry and per thread start.
 __device__ void fe32_from_fe(fe32 h, const fe f) {
     uint8_t s[32];
     fe_tobytes(s, f);
     for (int i = 0; i < 8; i++)
         h[i] = (uint32_t)s[4*i] | ((uint32_t)s[4*i+1] << 8) |
                ((uint32_t)s[4*i+2] << 16) | ((uint32_t)s[4*i+3] << 24);
-}
-__device__ void fe_from_fe32(fe h, const fe32 f) {
-    uint8_t s[32];
-    fe32_tobytes(s, f);          // canonical, so bit 255 is clear
-    fe_frombytes(h, s);
 }

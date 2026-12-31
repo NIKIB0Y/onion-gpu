@@ -241,7 +241,7 @@ struct Shared {
 // local memory per key.  The step to the next centre, C + tab[GROUP_NP], rides
 // along as two more quotients (it needs x as well).
 //
-// Per key: (3 + 2*4) / 2 = 5.5 muls, plus one fe_invert per group.
+// Per key: (3 + 2*4) / 2 = 5.5 muls, plus one fe32_invert per group.
 //
 // sink(idx, y) receives every affine y, idx = cidx + offset.  Templated so the
 // search kernel and the differential self-test run the same arithmetic.
@@ -283,14 +283,8 @@ __device__ __forceinline__ void run_group(fe32 xc, fe32 yc, uint32_t cidx,
     fe32_add(n, u, v);  fe32_mul(Wx, n, prefix);
     fe32_1_plus(t, ka);  fe32_mul(prefix, prefix, t);
 
-    // The one inversion per group runs in the 10-limb arithmetic.
     fe32 inv;
-    {
-        fe z, zi;
-        fe_from_fe32(z, prefix);
-        fe_invert(zi, z);
-        fe32_from_fe(inv, zi);
-    }
+    fe32_invert(inv, prefix);
 
     sink(cidx, yc);                        // the centre, before it is replaced
 
