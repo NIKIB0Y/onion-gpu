@@ -98,15 +98,15 @@ __device__ void fe_tobytes(uint8_t s[32], const fe h) {
 }
 
 // -------------------------------------------------------------------------
-// Limb bounds.  fe_mul ends with ref10's *rounding* carry chain, so its
-// outputs are centred: |even limb| <= 2^25, |odd limb| <= 2^24 (plus a sliver
-// on limbs 1 and 5).  Call that magnitude one "unit".
+// Limb bounds.  fe_mul and fe_sq end with ref10's *rounding* carry chain, so
+// their outputs are centred: |even limb| <= 2^25, |odd limb| <= 2^24 (plus a
+// sliver on limbs 1 and 5).  Call that magnitude one "unit".
 //
 // The 19x and 2x pre-multiplied operands are int32, so every product is one
 // 32x32->64 multiply-add (IMAD.WIDE) instead of a 64x64 multiply.  That needs
-// 19 * |g_i| < 2^31, i.e. fe_mul's second operand, which gets the 19, must be
-// at most 3.3 units.  The first operand may be wider: only 2 * |f_odd| < 2^31
-// is required of it.
+// 19 * |g_i| < 2^31, i.e. the operand that gets the 19 -- g in fe_mul, f in
+// fe_sq -- must be at most 3.3 units.  The f operand of fe_mul may be wider:
+// only 2 * |f_odd| < 2^31 is required of it.
 //
 // The int64 accumulators hold 190 * 2^50 * w_f * w_g (w = width in units),
 // which stays below 2^63 for w_f * w_g up to 43.  The widest product in this
@@ -151,7 +151,24 @@ __device__ void fe_mul(fe h, const fe f, const fe g) {
     FE_CARRY_CHAIN
 }
 
-__device__ void fe_sq(fe h, const fe f) { fe_mul(h, f, f); }
+// Dedicated squaring (ref10): 55 products instead of 100.  f gets the 19x and
+// 38x pre-multiplication here, so f must be at most 3.3 units.
+__device__ void fe_sq(fe h, const fe f) {
+    int32_t f0=f[0],f1=f[1],f2=f[2],f3=f[3],f4=f[4],f5=f[5],f6=f[6],f7=f[7],f8=f[8],f9=f[9];
+    int32_t f0_2=2*f0,f1_2=2*f1,f2_2=2*f2,f3_2=2*f3,f4_2=2*f4,f5_2=2*f5,f6_2=2*f6,f7_2=2*f7;
+    int32_t f5_38=38*f5,f6_19=19*f6,f7_38=38*f7,f8_19=19*f8,f9_38=38*f9;
+    int64_t h0=M(f0,f0)  +M(f1_2,f9_38)+M(f2_2,f8_19)+M(f3_2,f7_38)+M(f4_2,f6_19)+M(f5,f5_38);
+    int64_t h1=M(f0_2,f1)+M(f2,f9_38)  +M(f3_2,f8_19)+M(f4,f7_38)  +M(f5_2,f6_19);
+    int64_t h2=M(f0_2,f2)+M(f1_2,f1)   +M(f3_2,f9_38)+M(f4_2,f8_19)+M(f5_2,f7_38)+M(f6,f6_19);
+    int64_t h3=M(f0_2,f3)+M(f1_2,f2)   +M(f4,f9_38)  +M(f5_2,f8_19)+M(f6,f7_38);
+    int64_t h4=M(f0_2,f4)+M(f1_2,f3_2) +M(f2,f2)     +M(f5_2,f9_38)+M(f6_2,f8_19)+M(f7,f7_38);
+    int64_t h5=M(f0_2,f5)+M(f1_2,f4)   +M(f2_2,f3)   +M(f6,f9_38)  +M(f7_2,f8_19);
+    int64_t h6=M(f0_2,f6)+M(f1_2,f5_2) +M(f2_2,f4)   +M(f3_2,f3)   +M(f7_2,f9_38)+M(f8,f8_19);
+    int64_t h7=M(f0_2,f7)+M(f1_2,f6)   +M(f2_2,f5)   +M(f3_2,f4)   +M(f8,f9_38);
+    int64_t h8=M(f0_2,f8)+M(f1_2,f7_2) +M(f2_2,f6)   +M(f3_2,f5_2) +M(f4,f4)     +M(f9,f9_38);
+    int64_t h9=M(f0_2,f9)+M(f1_2,f8)   +M(f2_2,f7)   +M(f3_2,f6)   +M(f4_2,f5);
+    FE_CARRY_CHAIN
+}
 
 #undef M
 
