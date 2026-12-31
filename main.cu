@@ -638,6 +638,33 @@ static void get_entropy(void *buf, size_t len) {
 #endif
 }
 
+// The search and self-test kernels hold GROUP_NP-sized arrays per thread, and
+// the driver reserves that local memory for every thread slot on the GPU when
+// such a kernel is first launched.  If the card cannot hold it, say so and how
+// to fix it instead of a bare "out of memory".
+static void check_launch(cudaError_t e, const void *kernel) {
+    if (e == cudaErrorMemoryAllocation || e == cudaErrorLaunchOutOfResources) {
+        cudaFuncAttributes fa;
+        int dev = 0, sms = 0, tps = 0;
+        if (cudaFuncGetAttributes(&fa, kernel) == cudaSuccess &&
+            cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&tps, cudaDevAttrMaxThreadsPerMultiProcessor, dev) == cudaSuccess)
+            fprintf(stderr, "Kernel launch failed: %s\n"
+                            "Each thread needs %zu bytes of local memory, and the driver reserves\n"
+                            "that for every thread slot on the GPU: %.1f GB here.  It is almost\n"
+                            "all proportional to GROUP_NP (%d in this build): rebuilding with\n"
+                            "-DGROUP_NP=%d halves it.\n",
+                    cudaGetErrorString(e), (size_t)fa.localSizeBytes,
+                    (double)fa.localSizeBytes * tps * sms / 1e9, GROUP_NP,
+                    GROUP_NP / 2 > 0 ? GROUP_NP / 2 : 1);
+        else
+            fprintf(stderr, "Kernel launch failed: %s\n", cudaGetErrorString(e));
+        exit(1);
+    }
+    CUDA_CHECK(e);
+}
+
 static void secure_zero(void *p, size_t n) {
     volatile uint8_t *v = (volatile uint8_t *)p;
     while (n--) *v++ = 0;
@@ -916,6 +943,8 @@ int main(int argc, char **argv) {
         CUDA_CHECK(cudaMemcpy(d_sc, seed, 32, cudaMemcpyHostToDevice));
 
         chaintest_produce_kernel<<<1,1>>>(d_sc, d_tab, d_y, d_bad);
+        check_launch(cudaGetLastError(), (const void *)chaintest_produce_kernel);
+        check_launch(cudaDeviceSynchronize(), (const void *)chaintest_produce_kernel);
         chaintest_verify_kernel<<<(CHAINTEST_KEYS+127)/128, 128>>>(d_sc, d_y, d_bad);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -959,9 +988,10 @@ int main(int argc, char **argv) {
     unsigned long long zero64 = 0;
     CUDA_CHECK(cudaMemcpy(d_counter, &zero64, sizeof(zero64), cudaMemcpyHostToDevice));
 
-    int dev = 0, sms = 0, watchdog = 0;
+    int dev = 0, sms = 0, threads_per_sm = 0, watchdog = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(&threads_per_sm, cudaDevAttrMaxThreadsPerMultiProcessor, dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&watchdog, cudaDevAttrKernelExecTimeout, dev));
 
     int blocks = BLOCKS;
@@ -973,18 +1003,27 @@ int main(int argc, char **argv) {
         blocks = sms * per_sm * WAVES;
     }
 
+    // The driver reserves the kernel's local memory for every thread slot on
+    // the GPU, so this is what a launch needs, whatever its size.
+    cudaFuncAttributes fattr;
+    CUDA_CHECK(cudaFuncGetAttributes(&fattr, vanity_kernel));
+    const double local_gb = (double)fattr.localSizeBytes * threads_per_sm * sms / 1e9;
+
     const bool auto_groups = GROUPS <= 0;
     const double target_s = (watchdog ? WATCHDOG_LAUNCH_MS : TARGET_LAUNCH_MS) / 1000.0;
     int groups = auto_groups ? FIRST_GROUPS : GROUPS;
 
     if (auto_groups)
-        printf("Launch: %d blocks x %d threads, sized to ~%.2f s per launch%s\n\n",
+        printf("Launch: %d blocks x %d threads, sized to ~%.2f s per launch%s; "
+               "%.1f GB of local memory\n\n",
                blocks, THREADS_PER_BLOCK, target_s,
-               watchdog ? " (this GPU has a kernel time limit)" : "");
+               watchdog ? " (this GPU has a kernel time limit)" : "", local_gb);
     else
-        printf("Launch: %d blocks x %d threads, %d groups = %llu keys/launch\n\n",
+        printf("Launch: %d blocks x %d threads, %d groups = %llu keys/launch; "
+               "%.1f GB of local memory\n\n",
                blocks, THREADS_PER_BLOCK, groups,
-               (unsigned long long)blocks * THREADS_PER_BLOCK * groups * KEYS_PER_GROUP);
+               (unsigned long long)blocks * THREADS_PER_BLOCK * groups * KEYS_PER_GROUP,
+               local_gb);
 
     long found_total = 0;
     unsigned long long total_keys = 0, hits_total = 0;
@@ -1017,8 +1056,8 @@ int main(int argc, char **argv) {
         vanity_kernel<<<blocks, THREADS_PER_BLOCK>>>(
             plen, target, mask, launch_idx, d_results, d_shared, stop_at, d_counter,
             d_tab, groups);
-        CUDA_CHECK(cudaGetLastError());
-        CUDA_CHECK(cudaDeviceSynchronize());
+        check_launch(cudaGetLastError(), (const void *)vanity_kernel);
+        check_launch(cudaDeviceSynchronize(), (const void *)vanity_kernel);
         clk::time_point l1 = clk::now();
 
         CUDA_CHECK(cudaMemcpy(&sh, d_shared, sizeof(sh), cudaMemcpyDeviceToHost));
