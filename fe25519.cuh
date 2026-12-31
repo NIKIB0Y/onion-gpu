@@ -130,7 +130,21 @@ __device__ void fe_tobytes(uint8_t s[32], const fe h) {
     h[4]=(int32_t)h4; h[5]=(int32_t)h5; h[6]=(int32_t)h6; h[7]=(int32_t)h7;    \
     h[8]=(int32_t)h8; h[9]=(int32_t)h9;
 
-#define M(a, b) ((int64_t)(a) * (b))
+// 32x32->64 signed multiply(-add), pinned in PTX.  As plain C ((int64_t)a * b),
+// LLVM rewrites sext(19*g) as 19*sext(g), and sext(trunc(x)) of an fe_mul
+// output as a 64-bit sign-extend-in-register, whenever an operand comes from an
+// earlier product; the backend then emits a three-instruction 64x64 multiply
+// instead of one IMAD.WIDE.
+__device__ __forceinline__ int64_t mulw(int32_t a, int32_t b) {
+    int64_t r;
+    asm("mul.wide.s32 %0, %1, %2;" : "=l"(r) : "r"(a), "r"(b));
+    return r;
+}
+__device__ __forceinline__ int64_t madw(int32_t a, int32_t b, int64_t c) {
+    int64_t r;
+    asm("mad.wide.s32 %0, %1, %2, %3;" : "=l"(r) : "r"(a), "r"(b), "l"(c));
+    return r;
+}
 
 __device__ void fe_mul(fe h, const fe f, const fe g) {
     int32_t f0=f[0],f1=f[1],f2=f[2],f3=f[3],f4=f[4],f5=f[5],f6=f[6],f7=f[7],f8=f[8],f9=f[9];
@@ -138,16 +152,16 @@ __device__ void fe_mul(fe h, const fe f, const fe g) {
     int32_t g1_19=19*g1,g2_19=19*g2,g3_19=19*g3,g4_19=19*g4,g5_19=19*g5;
     int32_t g6_19=19*g6,g7_19=19*g7,g8_19=19*g8,g9_19=19*g9;
     int32_t f1_2=2*f1,f3_2=2*f3,f5_2=2*f5,f7_2=2*f7,f9_2=2*f9;
-    int64_t h0=M(f0,g0)+M(f1_2,g9_19)+M(f2,g8_19)+M(f3_2,g7_19)+M(f4,g6_19)+M(f5_2,g5_19)+M(f6,g4_19)+M(f7_2,g3_19)+M(f8,g2_19)+M(f9_2,g1_19);
-    int64_t h1=M(f0,g1)+M(f1,g0)+M(f2,g9_19)+M(f3,g8_19)+M(f4,g7_19)+M(f5,g6_19)+M(f6,g5_19)+M(f7,g4_19)+M(f8,g3_19)+M(f9,g2_19);
-    int64_t h2=M(f0,g2)+M(f1_2,g1)+M(f2,g0)+M(f3_2,g9_19)+M(f4,g8_19)+M(f5_2,g7_19)+M(f6,g6_19)+M(f7_2,g5_19)+M(f8,g4_19)+M(f9_2,g3_19);
-    int64_t h3=M(f0,g3)+M(f1,g2)+M(f2,g1)+M(f3,g0)+M(f4,g9_19)+M(f5,g8_19)+M(f6,g7_19)+M(f7,g6_19)+M(f8,g5_19)+M(f9,g4_19);
-    int64_t h4=M(f0,g4)+M(f1_2,g3)+M(f2,g2)+M(f3_2,g1)+M(f4,g0)+M(f5_2,g9_19)+M(f6,g8_19)+M(f7_2,g7_19)+M(f8,g6_19)+M(f9_2,g5_19);
-    int64_t h5=M(f0,g5)+M(f1,g4)+M(f2,g3)+M(f3,g2)+M(f4,g1)+M(f5,g0)+M(f6,g9_19)+M(f7,g8_19)+M(f8,g7_19)+M(f9,g6_19);
-    int64_t h6=M(f0,g6)+M(f1_2,g5)+M(f2,g4)+M(f3_2,g3)+M(f4,g2)+M(f5_2,g1)+M(f6,g0)+M(f7_2,g9_19)+M(f8,g8_19)+M(f9_2,g7_19);
-    int64_t h7=M(f0,g7)+M(f1,g6)+M(f2,g5)+M(f3,g4)+M(f4,g3)+M(f5,g2)+M(f6,g1)+M(f7,g0)+M(f8,g9_19)+M(f9,g8_19);
-    int64_t h8=M(f0,g8)+M(f1_2,g7)+M(f2,g6)+M(f3_2,g5)+M(f4,g4)+M(f5_2,g3)+M(f6,g2)+M(f7_2,g1)+M(f8,g0)+M(f9_2,g9_19);
-    int64_t h9=M(f0,g9)+M(f1,g8)+M(f2,g7)+M(f3,g6)+M(f4,g5)+M(f5,g4)+M(f6,g3)+M(f7,g2)+M(f8,g1)+M(f9,g0);
+    int64_t h0 = mulw(f0, g0); h0 = madw(f1_2, g9_19, h0); h0 = madw(f2, g8_19, h0); h0 = madw(f3_2, g7_19, h0); h0 = madw(f4, g6_19, h0); h0 = madw(f5_2, g5_19, h0); h0 = madw(f6, g4_19, h0); h0 = madw(f7_2, g3_19, h0); h0 = madw(f8, g2_19, h0); h0 = madw(f9_2, g1_19, h0);
+    int64_t h1 = mulw(f0, g1); h1 = madw(f1, g0, h1); h1 = madw(f2, g9_19, h1); h1 = madw(f3, g8_19, h1); h1 = madw(f4, g7_19, h1); h1 = madw(f5, g6_19, h1); h1 = madw(f6, g5_19, h1); h1 = madw(f7, g4_19, h1); h1 = madw(f8, g3_19, h1); h1 = madw(f9, g2_19, h1);
+    int64_t h2 = mulw(f0, g2); h2 = madw(f1_2, g1, h2); h2 = madw(f2, g0, h2); h2 = madw(f3_2, g9_19, h2); h2 = madw(f4, g8_19, h2); h2 = madw(f5_2, g7_19, h2); h2 = madw(f6, g6_19, h2); h2 = madw(f7_2, g5_19, h2); h2 = madw(f8, g4_19, h2); h2 = madw(f9_2, g3_19, h2);
+    int64_t h3 = mulw(f0, g3); h3 = madw(f1, g2, h3); h3 = madw(f2, g1, h3); h3 = madw(f3, g0, h3); h3 = madw(f4, g9_19, h3); h3 = madw(f5, g8_19, h3); h3 = madw(f6, g7_19, h3); h3 = madw(f7, g6_19, h3); h3 = madw(f8, g5_19, h3); h3 = madw(f9, g4_19, h3);
+    int64_t h4 = mulw(f0, g4); h4 = madw(f1_2, g3, h4); h4 = madw(f2, g2, h4); h4 = madw(f3_2, g1, h4); h4 = madw(f4, g0, h4); h4 = madw(f5_2, g9_19, h4); h4 = madw(f6, g8_19, h4); h4 = madw(f7_2, g7_19, h4); h4 = madw(f8, g6_19, h4); h4 = madw(f9_2, g5_19, h4);
+    int64_t h5 = mulw(f0, g5); h5 = madw(f1, g4, h5); h5 = madw(f2, g3, h5); h5 = madw(f3, g2, h5); h5 = madw(f4, g1, h5); h5 = madw(f5, g0, h5); h5 = madw(f6, g9_19, h5); h5 = madw(f7, g8_19, h5); h5 = madw(f8, g7_19, h5); h5 = madw(f9, g6_19, h5);
+    int64_t h6 = mulw(f0, g6); h6 = madw(f1_2, g5, h6); h6 = madw(f2, g4, h6); h6 = madw(f3_2, g3, h6); h6 = madw(f4, g2, h6); h6 = madw(f5_2, g1, h6); h6 = madw(f6, g0, h6); h6 = madw(f7_2, g9_19, h6); h6 = madw(f8, g8_19, h6); h6 = madw(f9_2, g7_19, h6);
+    int64_t h7 = mulw(f0, g7); h7 = madw(f1, g6, h7); h7 = madw(f2, g5, h7); h7 = madw(f3, g4, h7); h7 = madw(f4, g3, h7); h7 = madw(f5, g2, h7); h7 = madw(f6, g1, h7); h7 = madw(f7, g0, h7); h7 = madw(f8, g9_19, h7); h7 = madw(f9, g8_19, h7);
+    int64_t h8 = mulw(f0, g8); h8 = madw(f1_2, g7, h8); h8 = madw(f2, g6, h8); h8 = madw(f3_2, g5, h8); h8 = madw(f4, g4, h8); h8 = madw(f5_2, g3, h8); h8 = madw(f6, g2, h8); h8 = madw(f7_2, g1, h8); h8 = madw(f8, g0, h8); h8 = madw(f9_2, g9_19, h8);
+    int64_t h9 = mulw(f0, g9); h9 = madw(f1, g8, h9); h9 = madw(f2, g7, h9); h9 = madw(f3, g6, h9); h9 = madw(f4, g5, h9); h9 = madw(f5, g4, h9); h9 = madw(f6, g3, h9); h9 = madw(f7, g2, h9); h9 = madw(f8, g1, h9); h9 = madw(f9, g0, h9);
     FE_CARRY_CHAIN
 }
 
@@ -157,20 +171,18 @@ __device__ void fe_sq(fe h, const fe f) {
     int32_t f0=f[0],f1=f[1],f2=f[2],f3=f[3],f4=f[4],f5=f[5],f6=f[6],f7=f[7],f8=f[8],f9=f[9];
     int32_t f0_2=2*f0,f1_2=2*f1,f2_2=2*f2,f3_2=2*f3,f4_2=2*f4,f5_2=2*f5,f6_2=2*f6,f7_2=2*f7;
     int32_t f5_38=38*f5,f6_19=19*f6,f7_38=38*f7,f8_19=19*f8,f9_38=38*f9;
-    int64_t h0=M(f0,f0)  +M(f1_2,f9_38)+M(f2_2,f8_19)+M(f3_2,f7_38)+M(f4_2,f6_19)+M(f5,f5_38);
-    int64_t h1=M(f0_2,f1)+M(f2,f9_38)  +M(f3_2,f8_19)+M(f4,f7_38)  +M(f5_2,f6_19);
-    int64_t h2=M(f0_2,f2)+M(f1_2,f1)   +M(f3_2,f9_38)+M(f4_2,f8_19)+M(f5_2,f7_38)+M(f6,f6_19);
-    int64_t h3=M(f0_2,f3)+M(f1_2,f2)   +M(f4,f9_38)  +M(f5_2,f8_19)+M(f6,f7_38);
-    int64_t h4=M(f0_2,f4)+M(f1_2,f3_2) +M(f2,f2)     +M(f5_2,f9_38)+M(f6_2,f8_19)+M(f7,f7_38);
-    int64_t h5=M(f0_2,f5)+M(f1_2,f4)   +M(f2_2,f3)   +M(f6,f9_38)  +M(f7_2,f8_19);
-    int64_t h6=M(f0_2,f6)+M(f1_2,f5_2) +M(f2_2,f4)   +M(f3_2,f3)   +M(f7_2,f9_38)+M(f8,f8_19);
-    int64_t h7=M(f0_2,f7)+M(f1_2,f6)   +M(f2_2,f5)   +M(f3_2,f4)   +M(f8,f9_38);
-    int64_t h8=M(f0_2,f8)+M(f1_2,f7_2) +M(f2_2,f6)   +M(f3_2,f5_2) +M(f4,f4)     +M(f9,f9_38);
-    int64_t h9=M(f0_2,f9)+M(f1_2,f8)   +M(f2_2,f7)   +M(f3_2,f6)   +M(f4_2,f5);
+    int64_t h0 = mulw(f0, f0); h0 = madw(f1_2, f9_38, h0); h0 = madw(f2_2, f8_19, h0); h0 = madw(f3_2, f7_38, h0); h0 = madw(f4_2, f6_19, h0); h0 = madw(f5, f5_38, h0);
+    int64_t h1 = mulw(f0_2, f1); h1 = madw(f2, f9_38, h1); h1 = madw(f3_2, f8_19, h1); h1 = madw(f4, f7_38, h1); h1 = madw(f5_2, f6_19, h1);
+    int64_t h2 = mulw(f0_2, f2); h2 = madw(f1_2, f1, h2); h2 = madw(f3_2, f9_38, h2); h2 = madw(f4_2, f8_19, h2); h2 = madw(f5_2, f7_38, h2); h2 = madw(f6, f6_19, h2);
+    int64_t h3 = mulw(f0_2, f3); h3 = madw(f1_2, f2, h3); h3 = madw(f4, f9_38, h3); h3 = madw(f5_2, f8_19, h3); h3 = madw(f6, f7_38, h3);
+    int64_t h4 = mulw(f0_2, f4); h4 = madw(f1_2, f3_2, h4); h4 = madw(f2, f2, h4); h4 = madw(f5_2, f9_38, h4); h4 = madw(f6_2, f8_19, h4); h4 = madw(f7, f7_38, h4);
+    int64_t h5 = mulw(f0_2, f5); h5 = madw(f1_2, f4, h5); h5 = madw(f2_2, f3, h5); h5 = madw(f6, f9_38, h5); h5 = madw(f7_2, f8_19, h5);
+    int64_t h6 = mulw(f0_2, f6); h6 = madw(f1_2, f5_2, h6); h6 = madw(f2_2, f4, h6); h6 = madw(f3_2, f3, h6); h6 = madw(f7_2, f9_38, h6); h6 = madw(f8, f8_19, h6);
+    int64_t h7 = mulw(f0_2, f7); h7 = madw(f1_2, f6, h7); h7 = madw(f2_2, f5, h7); h7 = madw(f3_2, f4, h7); h7 = madw(f8, f9_38, h7);
+    int64_t h8 = mulw(f0_2, f8); h8 = madw(f1_2, f7_2, h8); h8 = madw(f2_2, f6, h8); h8 = madw(f3_2, f5_2, h8); h8 = madw(f4, f4, h8); h8 = madw(f9, f9_38, h8);
+    int64_t h9 = mulw(f0_2, f9); h9 = madw(f1_2, f8, h9); h9 = madw(f2_2, f7, h9); h9 = madw(f3_2, f6, h9); h9 = madw(f4_2, f5, h9);
     FE_CARRY_CHAIN
 }
-
-#undef M
 
 // Bring any small-limbed element (e.g. straight from fe_frombytes, which gives
 // up to two units) back to one unit.
