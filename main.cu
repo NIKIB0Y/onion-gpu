@@ -67,7 +67,10 @@ static double secs(clk::time_point a, clk::time_point b) {
 #define THREADS_PER_BLOCK 128
 #endif
 // BLOCKS: 0 sizes the grid at run time to WAVES full waves of the GPU it runs
-// on, so no partial last wave is left running mostly empty.
+// on, so no partial last wave is left running mostly empty.  A single wave
+// runs every block in the same phase at once (inverting, then storing, then
+// loading) and was measurably slower; many waves pay the per-thread setup more
+// often.
 #ifndef BLOCKS
 #define BLOCKS            0
 #endif
@@ -77,14 +80,26 @@ static double secs(clk::time_point a, clk::time_point b) {
 #ifndef GROUP_NP
 #define GROUP_NP          512    // +/- pairs per group; one inversion per group
 #endif
+// GROUPS: groups per thread per launch.  0 (the default) sizes it at run time
+// so that a launch takes about TARGET_LAUNCH_MS -- or WATCHDOG_LAUNCH_MS on a
+// GPU whose kernels the OS kills after a time limit, which is the case when it
+// drives a display (2 s by default on Windows).  Longer launches spread each
+// thread's setup (two SHA-512s and a scalar multiplication) over more keys.
 #ifndef GROUPS
-#define GROUPS            17     // groups per thread per launch
+#define GROUPS            0
 #endif
+#ifndef TARGET_LAUNCH_MS
+#define TARGET_LAUNCH_MS  1750
+#endif
+#ifndef WATCHDOG_LAUNCH_MS
+#define WATCHDOG_LAUNCH_MS 900
+#endif
+#define FIRST_GROUPS      4      // the first, calibrating launch: short on any GPU
+#define MAX_GROUPS        100000 // keeps 8 * key index below 2^32 (see scalar_add_small)
 #ifndef MIN_BLOCKS_PER_SM
 #define MIN_BLOCKS_PER_SM 3
 #endif
 #define KEYS_PER_GROUP    (2 * GROUP_NP + 1)
-#define KEYS_PER_THREAD   (GROUPS * KEYS_PER_GROUP)
 #define MAX_SLOTS         256    // results captured per launch
 
 // The fast path compares the top bits of one 64-bit word, so it covers
@@ -162,8 +177,8 @@ __device__ void clamp_scalar(uint8_t scalar[32], const uint8_t h64[64]) {
 }
 
 // scalar = sc + n, little-endian 256-bit.  The search uses n = 8*index with
-// index < KEYS_PER_THREAD, so n < 2^18 at the default settings; the carry
-// chain below is correct for any uint32_t.
+// index < groups * KEYS_PER_GROUP <= MAX_GROUPS * KEYS_PER_GROUP < 2^29, so n
+// fits in 32 bits; the carry chain below is correct for any uint32_t.
 __device__ void scalar_add_small(uint8_t out[32], const uint8_t sc[32], uint32_t n) {
     uint32_t carry = 0;
     for (int i = 0; i < 32; i++) {
@@ -376,7 +391,8 @@ __global__ void vanity_kernel(int plen, uint64_t target, uint64_t mask,
                               Shared * __restrict__ sh,
                               unsigned int stop_at,
                               unsigned long long * __restrict__ counter,
-                              const ge_aff32 * __restrict__ tab)
+                              const ge_aff32 * __restrict__ tab,
+                              int groups)
 {
     const int gtid = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -404,7 +420,7 @@ __global__ void vanity_kernel(int plen, uint64_t target, uint64_t mask,
     fe32 Wp[GROUP_NP], Wm[GROUP_NP], Ks[GROUP_NP];
     unsigned long long local_count = 0;
 
-    for (int g = 0; g < GROUPS; g++) {
+    for (int g = 0; g < groups; g++) {
         // Volatile: another block may have finished the job.  A plain load
         // here would let the compiler hoist it out of the loop.
         if (*(volatile unsigned int *)&sh->stored >= stop_at) break;
@@ -943,27 +959,45 @@ int main(int argc, char **argv) {
     unsigned long long zero64 = 0;
     CUDA_CHECK(cudaMemcpy(d_counter, &zero64, sizeof(zero64), cudaMemcpyHostToDevice));
 
+    int dev = 0, sms = 0, watchdog = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(&watchdog, cudaDevAttrKernelExecTimeout, dev));
+
     int blocks = BLOCKS;
     if (blocks <= 0) {
-        int dev = 0, sms = 0, per_sm = 0;
-        CUDA_CHECK(cudaGetDevice(&dev));
-        CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+        int per_sm = 0;
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
             &per_sm, vanity_kernel, THREADS_PER_BLOCK, 0));
         if (per_sm < 1) per_sm = 1;
         blocks = sms * per_sm * WAVES;
     }
 
-    printf("Launch: %d blocks x %d threads, %d keys/thread = %llu keys/launch\n\n",
-           blocks, THREADS_PER_BLOCK, KEYS_PER_THREAD,
-           (unsigned long long)blocks * THREADS_PER_BLOCK * KEYS_PER_THREAD);
+    const bool auto_groups = GROUPS <= 0;
+    const double target_s = (watchdog ? WATCHDOG_LAUNCH_MS : TARGET_LAUNCH_MS) / 1000.0;
+    int groups = auto_groups ? FIRST_GROUPS : GROUPS;
+
+    if (auto_groups)
+        printf("Launch: %d blocks x %d threads, sized to ~%.2f s per launch%s\n\n",
+               blocks, THREADS_PER_BLOCK, target_s,
+               watchdog ? " (this GPU has a kernel time limit)" : "");
+    else
+        printf("Launch: %d blocks x %d threads, %d groups = %llu keys/launch\n\n",
+               blocks, THREADS_PER_BLOCK, groups,
+               (unsigned long long)blocks * THREADS_PER_BLOCK * groups * KEYS_PER_GROUP);
 
     long found_total = 0;
     unsigned long long total_keys = 0, hits_total = 0;
     unsigned long long launch_idx = 0;
     clk::time_point t0 = clk::now();
 
-    while (!g_stop && (bench ? (launch_idx < 1) : (found_total < want))) {
+    // --bench: with automatic sizing, a few untimed launches converge on the
+    // launch size first, then one launch is measured.
+    bool bench_final = !auto_groups;
+    int calibrations = 0;
+    bool bench_done = false;
+
+    while (!g_stop && (bench ? !bench_done : (found_total < want))) {
         unsigned int stop_at = bench ? 0xffffffffu
                                      : (unsigned int)((want - found_total < MAX_SLOTS)
                                                       ? (want - found_total) : MAX_SLOTS);
@@ -978,10 +1012,12 @@ int main(int argc, char **argv) {
         Shared sh = {0, 0, 0};
         CUDA_CHECK(cudaMemcpy(d_shared, &sh, sizeof(sh), cudaMemcpyHostToDevice));
 
+        const unsigned long long keys_before = total_keys;
         clk::time_point l0 = clk::now();
         vanity_kernel<<<blocks, THREADS_PER_BLOCK>>>(
             plen, target, mask, launch_idx, d_results, d_shared, stop_at, d_counter,
-            d_tab);
+            d_tab, groups);
+        CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaDeviceSynchronize());
         clk::time_point l1 = clk::now();
 
@@ -1011,13 +1047,37 @@ int main(int argc, char **argv) {
         double lelapsed = secs(l0, l1);
         double elapsed   = secs(t0, l1);
         double rate     = elapsed > 0 ? total_keys / elapsed : 0;
+        const int groups_run = groups;
+
+        // Size the next launch from this one.  Proportional to the measured
+        // time, so the setup counts as group time at first and the size settles
+        // within a few launches; growth is capped at 4x a step, so one fast
+        // launch cannot produce one that hits a kernel time limit.  A launch cut
+        // short by a stop request is not a measurement.
+        bool converged = !auto_groups;
+        if (auto_groups && lelapsed > 0 && sh.stored < stop_at) {
+            long next = (long)(groups * target_s / lelapsed + 0.5);
+            if (next > 4L * groups) next = 4L * groups;
+            if (next < 1) next = 1;
+            if (next > MAX_GROUPS) next = MAX_GROUPS;
+            converged = labs(next - groups) <= groups / 10;
+            groups = (int)next;
+        }
 
         if (bench) {
-            double keys = (double)total_keys;
-            printf("Keys:      %llu in %.3f s\n", total_keys, lelapsed);
-            printf("Rate:      %.1f M keys/s\n", keys / lelapsed / 1e6);
-            printf("Hits:      %u  (expected %.1f for a %d-character prefix)\n",
-                   sh.hits, keys / expected, plen);
+            if (bench_final) {
+                const unsigned long long launch_keys = total_keys - keys_before;
+                const double keys = (double)launch_keys;
+                printf("Groups:    %d per thread%s\n", groups_run,
+                       auto_groups ? " (sized automatically)" : "");
+                printf("Keys:      %llu in %.3f s\n", launch_keys, lelapsed);
+                printf("Rate:      %.1f M keys/s\n", keys / lelapsed / 1e6);
+                printf("Hits:      %u  (expected %.1f for a %d-character prefix)\n",
+                       sh.hits, keys / expected, plen);
+                bench_done = true;
+            } else if (converged || ++calibrations >= 8) {
+                bench_final = true;
+            }
         } else {
             printf("\rKeys: %llu  rate: %.1f M/s  elapsed: %.1fs  ETA: %s        ",
                    total_keys, rate / 1e6, elapsed,
