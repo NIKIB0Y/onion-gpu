@@ -418,7 +418,9 @@ Tuning knobs can be overridden at compile time without editing the source:
 `GROUP_NP`, `GROUPS` (0, the default, sizes it at run time), `TARGET_LAUNCH_MS`
 (1750) and `WATCHDOG_LAUNCH_MS` (900) for that sizing, `BLOCKS` (0, the default,
 sizes the grid at run time), `WAVES`, `THREADS_PER_BLOCK`, `MIN_BLOCKS_PER_SM`,
-`FAST_CHARS`. For example `nvcc -DGROUP_NP=256 ...`.
+`FAST_CHARS`. For example `make -B NVCCFLAGS=-DGROUP_NP=256` (`-B` forces the
+rebuild, since make does not notice changed flags), or `nvcc -DGROUP_NP=256 ...`
+on Windows.
 
 ## Comparison with mkp224o
 
