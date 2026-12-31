@@ -126,57 +126,40 @@ __device__ void ge_p3_tobytes(uint8_t pubkey[32], const ge_p3 *p) {
 }
 
 // -------------------------------------------------------------------------
-// Cached affine point: (y-x, y+x, 2*d*x*y) for a point with Z = 1.
-// Limbs are canonical (see ge_cached_from_p3).
+// Affine points for the search.
+//
+// d = -121665/121666 mod p in limb form (ref10's d; 2d is load_2d above).
 // -------------------------------------------------------------------------
-typedef struct { fe YmX, YpX, T2d; } ge_cached;
+__device__ __forceinline__ void load_d(fe h) {
+    h[0]=-10913610; h[1]=13857413;  h[2]=-15372611; h[3]=6949391;  h[4]=114729;
+    h[5]=-8787816;  h[6]=-6275908;  h[7]=-3247719;  h[8]=-18696448; h[9]=-12055116;
+}
 
-// Build the cached form of a projective point: normalise to affine, then
-// canonicalise every limb.  One inversion, done once at startup.
-__device__ void ge_cached_from_p3(ge_cached *c, const ge_p3 *p) {
-    fe recip, x, y, t;
+// Affine point with dt = d*x*y precomputed.  All three are fe_mul outputs, so
+// one unit wide.
+typedef struct { fe x, y, dt; } ge_aff;
+
+__device__ void ge_p3_to_affine(fe x, fe y, const ge_p3 *p) {
+    fe recip;
     fe_invert(recip, p->Z);
     fe_mul(x, p->X, recip);
     fe_mul(y, p->Y, recip);
-    fe_canonicalize(x);
-    fe_canonicalize(y);
-
-    fe_sub(c->YmX, y, x);
-    fe_add(c->YpX, y, x);
-    fe_mul(t, x, y);
-    fe k; load_2d(k);
-    fe_mul(c->T2d, t, k);
-
-    fe_canonicalize(c->YmX);
-    fe_canonicalize(c->YpX);
-    fe_canonicalize(c->T2d);
 }
 
-// -------------------------------------------------------------------------
-// Mixed addition r = p + q with q cached and affine (Z_q = 1), giving the
-// "completed" coordinates (E:H:G:F).  Because Z_q = 1, D = 2*Z_p*Z_q needs no
-// multiply, so this is 3 muls; with the 4 of ge_p1p1_to_p3 the step is 7 muls
-// total, the known optimum for mixed addition on a = -1 twisted Edwards
-// (madd-2008-hwcd-3).
-//
-// Limb growth, in units of the fe_mul output bound (|even limb| <= 2^25,
-// |odd limb| <= 2^24; see fe25519.cuh):
-//     A,B,C = fe_mul outputs                              -> 1
-//     Y-X, Y+X; the cached constants (canonical, >= 0)    -> 2
-//     D = 2Z                                              -> 2
-//     E = B-A -> 2     H = B+A -> 2
-//     F = D-C -> 3     G = D+C -> 3
-// ge_p1p1_to_p3 then puts the 19x pre-multiplication on E, G, G and H -- at
-// most 3 units, inside the 3.3 limit -- and the widest product is F*G = 9.
-// -------------------------------------------------------------------------
-__device__ __forceinline__ void ge_madd(ge_p1p1 *r, const ge_p3 *p, const ge_cached *q) {
-    fe A, B, C, D, t;
-    fe_sub(t, p->Y, p->X); fe_mul(A, t, q->YmX);
-    fe_add(t, p->Y, p->X); fe_mul(B, t, q->YpX);
-    fe_mul(C, p->T, q->T2d);
-    fe_add(D, p->Z, p->Z);
-    fe_sub(r->X, B, A);   // E
-    fe_add(r->Y, B, A);   // H
-    fe_add(r->Z, D, C);   // G
-    fe_sub(r->T, D, C);   // F
+__device__ void ge_aff_from_p3(ge_aff *a, const ge_p3 *p) {
+    fe t, d;
+    ge_p3_to_affine(a->x, a->y, p);
+    fe_mul(t, a->x, a->y);
+    load_d(d);
+    fe_mul(a->dt, t, d);
+}
+
+// 1 - k and 1 + k: the two denominators of a paired addition.
+__device__ __forceinline__ void fe_1_minus(fe h, const fe k) {
+    h[0] = 1 - k[0];
+    for (int i = 1; i < 10; i++) h[i] = -k[i];
+}
+__device__ __forceinline__ void fe_1_plus(fe h, const fe k) {
+    h[0] = 1 + k[0];
+    for (int i = 1; i < 10; i++) h[i] = k[i];
 }

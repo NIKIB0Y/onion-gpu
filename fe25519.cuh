@@ -261,20 +261,6 @@ __device__ void fe_cmov(fe f, const fe g, uint32_t b) {
 }
 
 // -------------------------------------------------------------------------
-// Canonicalise limbs: round-trip through the byte encoding so every limb is
-// non-negative and minimal ([0,2^26) even, [0,2^25) odd).
-//
-// Load-bearing for the hot loop's overflow margin: ge_madd() multiplies the
-// cached step constants into every chain multiply, and fe_mul()'s int64
-// accumulator only has room for a bounded limb widening (see ge_madd).
-// -------------------------------------------------------------------------
-__device__ void fe_canonicalize(fe h) {
-    uint8_t s[32];
-    fe_tobytes(s, h);
-    fe_frombytes(h, s);
-}
-
-// -------------------------------------------------------------------------
 // Low 8 bytes of the canonical encoding, packed big-endian (byte 0 in the
 // most significant position).
 //

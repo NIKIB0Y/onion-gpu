@@ -73,15 +73,17 @@ static double secs(clk::time_point a, clk::time_point b) {
 #ifndef WAVES
 #define WAVES             6
 #endif
-#ifndef INNER_BATCH
-#define INNER_BATCH       16896  // keys per thread per launch (44 * BINV_N)
+#ifndef GROUP_NP
+#define GROUP_NP          512    // +/- pairs per group; one inversion per group
 #endif
-#ifndef BINV_N
-#define BINV_N            384    // keys per batch Z-inversion
+#ifndef GROUPS
+#define GROUPS            17     // groups per thread per launch
 #endif
 #ifndef MIN_BLOCKS_PER_SM
 #define MIN_BLOCKS_PER_SM 3
 #endif
+#define KEYS_PER_GROUP    (2 * GROUP_NP + 1)
+#define KEYS_PER_THREAD   (GROUPS * KEYS_PER_GROUP)
 #define MAX_SLOTS         256    // results captured per launch
 
 // The fast path compares the top bits of one 64-bit word, so it covers
@@ -107,19 +109,22 @@ static void handle_sigint(int s) { (void)s; g_stop = 1; }
 // -------------------------------------------------------------------------
 // Device-side constants, refreshed from the host
 // -------------------------------------------------------------------------
-__constant__ ge_cached c_step;      // 8 * BasePoint, cached affine form
 __constant__ uint8_t   c_root[32];  // fresh CSPRNG root, one per launch
 __constant__ char      c_prefix[64];
 
-__device__ ge_cached d_step_out;    // init_step_kernel -> host -> c_step
-
-__global__ void init_step_kernel() {
-    if (threadIdx.x || blockIdx.x) return;
+// The offset table, built once at startup:
+//     tab[i]        = 8(i+1) * B   for i < GROUP_NP
+//     tab[GROUP_NP] = 8 * KEYS_PER_GROUP * B, from one group's centre to the next
+// Multiples of 8 so every scalar the search visits stays clamped.
+__global__ void init_table_kernel(ge_aff *tab) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i > GROUP_NP) return;
+    uint32_t m = 8u * (i < GROUP_NP ? (uint32_t)(i + 1) : (uint32_t)KEYS_PER_GROUP);
     uint8_t sc[32] = {0};
-    sc[0] = 8;
-    ge_p3 S;
-    ge_scalarmult_base(&S, sc);
-    ge_cached_from_p3(&d_step_out, &S);
+    for (int b = 0; b < 4; b++) sc[b] = (uint8_t)(m >> (8*b));
+    ge_p3 P;
+    ge_scalarmult_base(&P, sc);
+    ge_aff_from_p3(&tab[i], &P);
 }
 
 // -------------------------------------------------------------------------
@@ -149,8 +154,8 @@ __device__ void clamp_scalar(uint8_t scalar[32], const uint8_t h64[64]) {
 }
 
 // scalar = sc + n, little-endian 256-bit.  The search uses n = 8*index with
-// index < INNER_BATCH, so n < 2^18 at the default settings; the carry chain
-// below is correct for any uint32_t.
+// index < KEYS_PER_THREAD, so n < 2^18 at the default settings; the carry
+// chain below is correct for any uint32_t.
 __device__ void scalar_add_small(uint8_t out[32], const uint8_t sc[32], uint32_t n) {
     uint32_t carry = 0;
     for (int i = 0; i < 32; i++) {
@@ -198,51 +203,92 @@ struct Shared {
 };
 
 // -------------------------------------------------------------------------
-// One batch of BINV_N keys: the incremental chain, a single inversion, and the
-// per-key affine y.
+// One group of KEYS_PER_GROUP keys around an affine centre C = (xc, yc):
+// C itself and C +/- Q_i for Q_i = tab[i-1] = 8i*B, i = 1..GROUP_NP.
 //
-// Montgomery's trick, fused into the chain.  With prefix_j = Z_0*...*Z_j and
-// W_j = Y_j * prefix_{j-1} stored instead of Y_j, the backward pass needs only
-//     y_k = W_k * inv   where inv = 1/prefix_k,   then inv *= Z_k
-// because W_k/prefix_k = Y_k*prefix_{k-1}/prefix_k = Y_k/Z_k.  That folds the
-// forward product into the values already being stored: two arrays instead of
-// four, 160 bytes of local traffic per key instead of ~400, at the same four
-// multiplies per key for the inversion machinery.
+// On a = -1 twisted Edwards, with k = d*xc*yc*x_i*y_i,
+//     y(C + Q_i) = (yc*y_i + xc*x_i) / (1 - k)
+//     y(C - Q_i) = (yc*y_i - xc*x_i) / (1 + k)
+// so a pair shares its three products.  The addition law is complete, so
+// neither denominator vanishes.  x is never needed: the prefix test reads y.
 //
-// Per-key cost: 7 (chain) + 2 (W, prefix) + 2 (y, inv) = 11 muls, plus one
-// fe_invert amortised over BINV_N keys (~1 mul at N=256) = ~12 muls/key.
+// Montgomery's trick, fused into the forward pass: store W_j = num_j *
+// prefix_{j-1}; walking back, y_j = W_j * inv and inv *= den_j.  Each pair
+// stores W+, W- and k (both denominators are rebuilt from k): 60 bytes of
+// local memory per key.  The step to the next centre, C + tab[GROUP_NP], rides
+// along as two more quotients (it needs x as well).
 //
-// sink(k, y) receives each affine y.  Templated so the search kernel and the
-// differential self-test run byte-for-byte the same arithmetic.
+// Per key: (3 + 2*4) / 2 = 5.5 muls, plus one fe_invert per group.
+//
+// sink(idx, y) receives every affine y, idx = cidx + offset.  Templated so the
+// search kernel and the differential self-test run the same arithmetic.
 // -------------------------------------------------------------------------
 template <typename Sink>
-__device__ __forceinline__ void run_batch(ge_p3 *P, fe *Wsave, fe *Zsave,
-                                          int batch, Sink sink) {
-    fe prefix;
+__device__ __forceinline__ void run_group(fe xc, fe yc, uint32_t cidx,
+                                          fe *Wp, fe *Wm, fe *Ks,
+                                          const ge_aff * __restrict__ tab,
+                                          Sink sink) {
+    fe c, prefix, u, v, n, t;
+    fe_mul(c, xc, yc);
     fe_1(prefix);
 
-    // #pragma unroll 1 keeps j a runtime index so Wsave/Zsave stay in local
-    // memory instead of consuming ~200 registers.
+    // #pragma unroll 1 keeps i a runtime index so Wp/Wm/Ks stay in local
+    // memory instead of consuming registers.
     #pragma unroll 1
-    for (int j = 0; j < batch; j++) {
-        fe_mul(Wsave[j], P->Y, prefix);
-        fe_copy(Zsave[j], P->Z);
-        fe_mul(prefix, prefix, P->Z);
-        ge_p1p1 t;
-        ge_madd(&t, P, &c_step);
-        ge_p1p1_to_p3(P, &t);
+    for (int i = 0; i < GROUP_NP; i++) {
+        const ge_aff *q = &tab[i];
+        fe_mul(u, yc, q->y);
+        fe_mul(v, xc, q->x);
+        fe_mul(Ks[i], c, q->dt);
+        fe_add(n, u, v);  fe_mul(Wp[i], n, prefix);
+        fe_1_minus(t, Ks[i]); fe_mul(prefix, prefix, t);
+        fe_sub(n, u, v);  fe_mul(Wm[i], n, prefix);
+        fe_1_plus(t, Ks[i]);  fe_mul(prefix, prefix, t);
     }
+
+    // Next centre: x = (xc*ya + yc*xa)/(1 + k), y = (yc*ya + xc*xa)/(1 - k).
+    const ge_aff *a = &tab[GROUP_NP];
+    fe ka, Wy, Wx;
+    fe_mul(u, yc, a->y);
+    fe_mul(v, xc, a->x);
+    fe_mul(ka, c, a->dt);
+    fe_add(n, u, v);  fe_mul(Wy, n, prefix);
+    fe_1_minus(t, ka); fe_mul(prefix, prefix, t);
+    fe_mul(u, xc, a->y);
+    fe_mul(v, yc, a->x);
+    fe_add(n, u, v);  fe_mul(Wx, n, prefix);
+    fe_1_plus(t, ka);  fe_mul(prefix, prefix, t);
 
     fe inv;
     fe_invert(inv, prefix);
 
+    sink(cidx, yc);                        // the centre, before it is replaced
+
+    fe_mul(xc, Wx, inv);
+    fe_1_plus(t, ka);  fe_mul(inv, inv, t);
+    fe_mul(yc, Wy, inv);
+    fe_1_minus(t, ka); fe_mul(inv, inv, t);
+
     #pragma unroll 1
-    for (int k = batch - 1; k >= 0; k--) {
+    for (int i = GROUP_NP - 1; i >= 0; i--) {
         fe y;
-        fe_mul(y, Wsave[k], inv);
-        sink(k, y);
-        fe_mul(inv, inv, Zsave[k]);
+        fe_mul(y, Wm[i], inv);
+        sink(cidx - (uint32_t)(i + 1), y);
+        fe_1_plus(t, Ks[i]);  fe_mul(inv, inv, t);
+        fe_mul(y, Wp[i], inv);
+        sink(cidx + (uint32_t)(i + 1), y);
+        fe_1_minus(t, Ks[i]); fe_mul(inv, inv, t);
     }
+}
+
+// The first centre of a thread is sc + 8*GROUP_NP, so that every key index
+// idx = cidx + offset is non-negative and the key's scalar is sc + 8*idx.
+__device__ void first_centre(fe xc, fe yc, const uint8_t sc[32]) {
+    uint8_t s0[32];
+    scalar_add_small(s0, sc, 8u * GROUP_NP);
+    ge_p3 P;
+    ge_scalarmult_base(&P, s0);
+    ge_p3_to_affine(xc, yc, &P);
 }
 
 // -------------------------------------------------------------------------
@@ -311,7 +357,8 @@ __global__ void vanity_kernel(int plen, uint64_t target, uint64_t mask,
                               Result * __restrict__ results,
                               Shared * __restrict__ sh,
                               unsigned int stop_at,
-                              unsigned long long * __restrict__ counter)
+                              unsigned long long * __restrict__ counter,
+                              const ge_aff * __restrict__ tab)
 {
     const int gtid = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -333,27 +380,25 @@ __global__ void vanity_kernel(int plen, uint64_t target, uint64_t mask,
     uint8_t sc[32];
     clamp_scalar(sc, h64);
 
-    ge_p3 P;
-    ge_scalarmult_base(&P, sc);
+    fe xc, yc;
+    first_centre(xc, yc, sc);
 
-    fe Wsave[BINV_N], Zsave[BINV_N];
+    fe Wp[GROUP_NP], Wm[GROUP_NP], Ks[GROUP_NP];
     unsigned long long local_count = 0;
 
-    for (int base = 0; base < INNER_BATCH; base += BINV_N) {
+    for (int g = 0; g < GROUPS; g++) {
         // Volatile: another block may have finished the job.  A plain load
         // here would let the compiler hoist it out of the loop.
         if (*(volatile unsigned int *)&sh->stored >= stop_at) break;
 
-        const int batch = (base + BINV_N <= INNER_BATCH) ? BINV_N : (INNER_BATCH - base);
-
-        run_batch(&P, Wsave, Zsave, batch,
-            [&] (int k, const fe y) {
+        run_group(xc, yc, (uint32_t)(g * KEYS_PER_GROUP + GROUP_NP),
+                  Wp, Wm, Ks, tab,
+            [&] (uint32_t idx, const fe y) {
                 if ((fe_low8_be(y) & mask) == target)
-                    handle_candidate(sc, h64 + 32, (uint32_t)(base + k), y,
-                                     plen, results, sh);
+                    handle_candidate(sc, h64 + 32, idx, y, plen, results, sh);
             });
 
-        local_count += batch;
+        local_count += KEYS_PER_GROUP;
     }
 
     atomicAdd(counter, local_count);
@@ -387,29 +432,33 @@ __global__ void selftest_kernel(uint8_t *out_pubkey, uint8_t *out_sha512, uint8_
     ge_p3_tobytes(out_pubkey, &Q);
 }
 
-// Differential test, producer: run the real batch machinery for one scalar and
+// Differential test, producer: run the real group machinery for one scalar and
 // emit every affine y, plus a check that fe_low8_be agrees with fe_tobytes.
 //
-// Two batches, because the search chains many of them and the point has to
-// carry correctly from one to the next.
-#define CHAINTEST_BATCHES 2
-__global__ void chaintest_produce_kernel(const uint8_t *sc, uint8_t *out_y, unsigned int *bad) {
+// Three groups, because the search chains many of them and the centre has to
+// step correctly from one to the next -- twice, so that a wrong x after the
+// first step shows up in the third group's y.
+#define CHAINTEST_GROUPS 3
+#define CHAINTEST_KEYS   (CHAINTEST_GROUPS * KEYS_PER_GROUP)
+__global__ void chaintest_produce_kernel(const uint8_t *sc, const ge_aff *tab,
+                                         uint8_t *out_y, unsigned int *bad) {
     if (threadIdx.x || blockIdx.x) return;
 
     uint8_t s[32];
     for (int i = 0; i < 32; i++) s[i] = sc[i];
 
-    ge_p3 P;
-    ge_scalarmult_base(&P, s);
+    fe xc, yc;
+    first_centre(xc, yc, s);
 
-    fe Wsave[BINV_N], Zsave[BINV_N];
-    for (int b = 0; b < CHAINTEST_BATCHES; b++) {
-        const int off = b * BINV_N;
-        run_batch(&P, Wsave, Zsave, BINV_N,
-            [&] (int k, const fe y) {
+    fe Wp[GROUP_NP], Wm[GROUP_NP], Ks[GROUP_NP];
+    for (int g = 0; g < CHAINTEST_GROUPS; g++) {
+        run_group(xc, yc, (uint32_t)(g * KEYS_PER_GROUP + GROUP_NP),
+                  Wp, Wm, Ks, tab,
+            [&] (uint32_t idx, const fe y) {
+                if (idx >= CHAINTEST_KEYS) { atomicExch(bad, 3u); return; }
                 uint8_t bb[32];
                 fe_tobytes(bb, y);
-                for (int i = 0; i < 32; i++) out_y[(off + k)*32 + i] = bb[i];
+                for (int i = 0; i < 32; i++) out_y[idx*32 + i] = bb[i];
 
                 uint64_t v = 0;
                 for (int i = 0; i < 8; i++) v = (v << 8) | bb[i];
@@ -422,7 +471,7 @@ __global__ void chaintest_produce_kernel(const uint8_t *sc, uint8_t *out_y, unsi
 __global__ void chaintest_verify_kernel(const uint8_t *sc, const uint8_t *chain_y,
                                         unsigned int *bad) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= CHAINTEST_BATCHES * BINV_N) return;
+    if (i >= CHAINTEST_KEYS) return;
 
     uint8_t s[32], fsc[32];
     for (int k = 0; k < 32; k++) s[k] = sc[k];
@@ -792,25 +841,27 @@ int main(int argc, char **argv) {
         printf("Self-test: base point OK, RFC 8032 vector 1 OK\n");
     }
 
-    // ---- cached step point
-    init_step_kernel<<<1,1>>>();
+    // ---- offset table: 8i*B for the paired additions, plus the centre step
+    ge_aff *d_tab = NULL;
+    CUDA_CHECK(cudaMalloc(&d_tab, sizeof(ge_aff) * (GROUP_NP + 1)));
+    init_table_kernel<<<(GROUP_NP + 1 + 127) / 128, 128>>>(d_tab);
+    CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
-    {
-        ge_cached step;
-        CUDA_CHECK(cudaMemcpyFromSymbol(&step, d_step_out, sizeof(step)));
-        CUDA_CHECK(cudaMemcpyToSymbol(c_step, &step, sizeof(step)));
-    }
     CUDA_CHECK(cudaMemcpyToSymbol(c_prefix, prefix, sizeof(prefix)));
 
-    // ---- differential self-test: the incremental chain and batch inversion
-    // for a whole batch, against full scalar multiplication of scalar+8i.
+    // ---- differential self-test: the paired additions, the centre steps and
+    // the batch inversion for whole groups, against full scalar multiplication
+    // of scalar+8i.
     {
         uint8_t seed[32];
         get_entropy(seed, sizeof(seed));   // a random scalar every run
         uint8_t *d_sc, *d_y;
         unsigned int *d_bad, h_bad = 0;
         CUDA_CHECK(cudaMalloc(&d_sc, 32));
-        CUDA_CHECK(cudaMalloc(&d_y, CHAINTEST_BATCHES * BINV_N * 32));
+        CUDA_CHECK(cudaMalloc(&d_y, CHAINTEST_KEYS * 32));
+        // y = 0 is not the y of any multiple of B, so a key the producer never
+        // emits cannot pass the comparison by accident.
+        CUDA_CHECK(cudaMemset(d_y, 0, CHAINTEST_KEYS * 32));
         CUDA_CHECK(cudaMalloc(&d_bad, sizeof(unsigned int)));
         CUDA_CHECK(cudaMemcpy(d_bad, &h_bad, sizeof(h_bad), cudaMemcpyHostToDevice));
         seed[0]  &= 248;      // a clamped scalar, as the search uses
@@ -818,8 +869,9 @@ int main(int argc, char **argv) {
         seed[31] |= 64;
         CUDA_CHECK(cudaMemcpy(d_sc, seed, 32, cudaMemcpyHostToDevice));
 
-        chaintest_produce_kernel<<<1,1>>>(d_sc, d_y, d_bad);
-        chaintest_verify_kernel<<<(CHAINTEST_BATCHES*BINV_N+127)/128, 128>>>(d_sc, d_y, d_bad);
+        chaintest_produce_kernel<<<1,1>>>(d_sc, d_tab, d_y, d_bad);
+        chaintest_verify_kernel<<<(CHAINTEST_KEYS+127)/128, 128>>>(d_sc, d_y, d_bad);
+        CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaDeviceSynchronize());
         CUDA_CHECK(cudaMemcpy(&h_bad, d_bad, sizeof(h_bad), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaFree(d_sc)); CUDA_CHECK(cudaFree(d_y)); CUDA_CHECK(cudaFree(d_bad));
@@ -834,8 +886,12 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Self-test FAILED: fe_low8_be disagrees with fe_tobytes.\n");
             return 1;
         }
+        if (h_bad == 3) {
+            fprintf(stderr, "Self-test FAILED: a group emitted a key index out of range.\n");
+            return 1;
+        }
         printf("Self-test: incremental chain matches scalar multiplication "
-               "over %d consecutive keys\n", CHAINTEST_BATCHES * BINV_N);
+               "over %d consecutive keys\n", CHAINTEST_KEYS);
     }
 
     Result *d_results = NULL, *h_results = NULL;
@@ -869,8 +925,8 @@ int main(int argc, char **argv) {
     }
 
     printf("Launch: %d blocks x %d threads, %d keys/thread = %llu keys/launch\n\n",
-           blocks, THREADS_PER_BLOCK, INNER_BATCH,
-           (unsigned long long)blocks * THREADS_PER_BLOCK * INNER_BATCH);
+           blocks, THREADS_PER_BLOCK, KEYS_PER_THREAD,
+           (unsigned long long)blocks * THREADS_PER_BLOCK * KEYS_PER_THREAD);
 
     long found_total = 0;
     unsigned long long total_keys = 0, hits_total = 0;
@@ -894,7 +950,8 @@ int main(int argc, char **argv) {
 
         clk::time_point l0 = clk::now();
         vanity_kernel<<<blocks, THREADS_PER_BLOCK>>>(
-            plen, target, mask, launch_idx, d_results, d_shared, stop_at, d_counter);
+            plen, target, mask, launch_idx, d_results, d_shared, stop_at, d_counter,
+            d_tab);
         CUDA_CHECK(cudaDeviceSynchronize());
         clk::time_point l1 = clk::now();
 
@@ -958,5 +1015,6 @@ int main(int argc, char **argv) {
     CUDA_CHECK(cudaFree(d_results));
     CUDA_CHECK(cudaFree(d_shared));
     CUDA_CHECK(cudaFree(d_counter));
+    CUDA_CHECK(cudaFree(d_tab));
     return 0;
 }
