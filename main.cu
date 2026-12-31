@@ -65,8 +65,13 @@ static double secs(clk::time_point a, clk::time_point b) {
 #ifndef THREADS_PER_BLOCK
 #define THREADS_PER_BLOCK 128
 #endif
+// BLOCKS: 0 sizes the grid at run time to WAVES full waves of the GPU it runs
+// on, so no partial last wave is left running mostly empty.
 #ifndef BLOCKS
-#define BLOCKS            512
+#define BLOCKS            0
+#endif
+#ifndef WAVES
+#define WAVES             6
 #endif
 #ifndef INNER_BATCH
 #define INNER_BATCH       16896  // keys per thread per launch (44 * BINV_N)
@@ -77,7 +82,6 @@ static double secs(clk::time_point a, clk::time_point b) {
 #ifndef MIN_BLOCKS_PER_SM
 #define MIN_BLOCKS_PER_SM 3
 #endif
-#define TOTAL_THREADS     (THREADS_PER_BLOCK * BLOCKS)
 #define MAX_SLOTS         256    // results captured per launch
 
 // The fast path compares the top bits of one 64-bit word, so it covers
@@ -853,9 +857,20 @@ int main(int argc, char **argv) {
     unsigned long long zero64 = 0;
     CUDA_CHECK(cudaMemcpy(d_counter, &zero64, sizeof(zero64), cudaMemcpyHostToDevice));
 
+    int blocks = BLOCKS;
+    if (blocks <= 0) {
+        int dev = 0, sms = 0, per_sm = 0;
+        CUDA_CHECK(cudaGetDevice(&dev));
+        CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &per_sm, vanity_kernel, THREADS_PER_BLOCK, 0));
+        if (per_sm < 1) per_sm = 1;
+        blocks = sms * per_sm * WAVES;
+    }
+
     printf("Launch: %d blocks x %d threads, %d keys/thread = %llu keys/launch\n\n",
-           BLOCKS, THREADS_PER_BLOCK, INNER_BATCH,
-           (unsigned long long)TOTAL_THREADS * INNER_BATCH);
+           blocks, THREADS_PER_BLOCK, INNER_BATCH,
+           (unsigned long long)blocks * THREADS_PER_BLOCK * INNER_BATCH);
 
     long found_total = 0;
     unsigned long long total_keys = 0, hits_total = 0;
@@ -878,7 +893,7 @@ int main(int argc, char **argv) {
         CUDA_CHECK(cudaMemcpy(d_shared, &sh, sizeof(sh), cudaMemcpyHostToDevice));
 
         clk::time_point l0 = clk::now();
-        vanity_kernel<<<BLOCKS, THREADS_PER_BLOCK>>>(
+        vanity_kernel<<<blocks, THREADS_PER_BLOCK>>>(
             plen, target, mask, launch_idx, d_results, d_shared, stop_at, d_counter);
         CUDA_CHECK(cudaDeviceSynchronize());
         clk::time_point l1 = clk::now();
