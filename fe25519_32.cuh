@@ -16,10 +16,6 @@
 // -------------------------------------------------------------------------
 typedef uint32_t fe32[8];
 
-__device__ __forceinline__ void fe32_copy(fe32 h, const fe32 f) {
-    for (int i = 0; i < 8; i++) h[i] = f[i];
-}
-
 // acc[base .. base+7] += f[j], f[j+2], f[j+4], f[j+6] times w, each product's
 // lo/hi words in an aligned (even, odd) pair so that ptxas can do it as one
 // IMAD.WIDE.U32.X; the carry out lands in acc[base+8].

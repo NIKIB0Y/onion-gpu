@@ -12,7 +12,7 @@ ARCH    ?= native
 # Extra nvcc options, such as the tuning knobs in main.cu.  make does not track
 # flags, so add -B to rebuild after changing them:
 #
-#   make -B NVCCFLAGS=-DGROUP_NP=256
+#   make -B NVCCFLAGS=-DGROUP_NP=128
 NVCCFLAGS ?=
 
 CFLAGS   = -O3 -arch=$(ARCH) -Xcompiler "-O3" --ptxas-options=-v -I. $(NVCCFLAGS)

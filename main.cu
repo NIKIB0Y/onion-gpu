@@ -78,7 +78,7 @@ static double secs(clk::time_point a, clk::time_point b) {
 #define WAVES             6
 #endif
 #ifndef GROUP_NP
-#define GROUP_NP          512    // +/- pairs per group; one inversion per group
+#define GROUP_NP          256    // +/- pairs per group; one inversion per group
 #endif
 // GROUPS: groups per thread per launch.  0 (the default) sizes it at run time
 // so that a launch takes about TARGET_LAUNCH_MS -- or WATCHDOG_LAUNCH_MS on a
@@ -101,6 +101,10 @@ static double secs(clk::time_point a, clk::time_point b) {
 #endif
 #define KEYS_PER_GROUP    (2 * GROUP_NP + 1)
 #define MAX_SLOTS         256    // results captured per launch
+
+static_assert(GROUPS <= MAX_GROUPS, "GROUPS is larger than MAX_GROUPS");
+static_assert(8ull * MAX_GROUPS * KEYS_PER_GROUP <= 0xffffffffull,
+              "GROUP_NP is too large: 8 * key index would overflow 32 bits");
 
 // The fast path compares the top bits of one 64-bit word, so it covers
 // floor(64/5) address characters exactly.  Longer prefixes fall through to the
@@ -637,7 +641,7 @@ static void get_entropy(void *buf, size_t len) {
 // such a kernel is first launched.  If the card cannot hold it, say so and how
 // to fix it instead of a bare "out of memory".
 static void check_launch(cudaError_t e, const void *kernel) {
-    if (e == cudaErrorMemoryAllocation || e == cudaErrorLaunchOutOfResources) {
+    if (e == cudaErrorMemoryAllocation) {
         cudaFuncAttributes fa;
         int dev = 0, sms = 0, tps = 0;
         if (cudaFuncGetAttributes(&fa, kernel) == cudaSuccess &&
