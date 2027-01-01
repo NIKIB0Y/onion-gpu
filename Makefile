@@ -9,11 +9,17 @@ NVCC    ?= nvcc
 #                         # portable binary or a build host without a GPU
 ARCH    ?= native
 
-CFLAGS   = -O3 -arch=$(ARCH) -Xcompiler "-O3" --ptxas-options=-v -I.
+# Extra nvcc options, such as the tuning knobs in main.cu.  make does not track
+# flags, so add -B to rebuild after changing them:
+#
+#   make -B NVCCFLAGS=-DGROUP_NP=256
+NVCCFLAGS ?=
+
+CFLAGS   = -O3 -arch=$(ARCH) -Xcompiler "-O3" --ptxas-options=-v -I. $(NVCCFLAGS)
 
 TARGET   = onion-gpu
 SRCS     = main.cu
-HDRS     = sha512.cuh sha3_256.cuh fe25519.cuh ge25519.cuh
+HDRS     = sha512.cuh sha3_256.cuh fe25519.cuh fe25519_32.cuh ge25519.cuh
 
 all: $(TARGET)
 

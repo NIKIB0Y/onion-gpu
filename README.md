@@ -7,9 +7,11 @@ GPU-accelerated Tor v3 vanity `.onion` address generator using CUDA.
 Generates Ed25519 key pairs on the GPU, computes the v3 onion address for each, and
 stops when it finds addresses starting with a chosen prefix.
 
-Measured on an RTX 5060 (Blackwell GB206, sm_120): **917 M keys/s** sustained —
-about 16× mkp224o on a Ryzen 7 5700X, [measured on the same
-machine](#comparison-with-mkp224o).
+Measured on an RTX 3060 12 GB (Ampere GA106, sm_86): **2.63 G keys/s** sustained,
+4.5× the previous version on the same card. That previous version measured
+917 M keys/s on an RTX 5060 — about 16× mkp224o on a Ryzen 7 5700X, [measured on
+that machine](#comparison-with-mkp224o); the RTX 5060 has not been re-measured with
+this version.
 
 Needs an NVIDIA GPU, the CUDA toolkit, and Linux.
 
@@ -146,9 +148,11 @@ GPU rather than only the one in the build machine.
 
 ## Compatibility
 
-Developed and measured on an RTX 5060 (Blackwell, sm_120) with CUDA 13.4 on Linux.
-Compilation is verified for sm_75 through sm_120; **execution has only been tested
-on that one card**, so treat other GPUs as untested rather than unsupported.
+Developed on an RTX 5060 (Blackwell, sm_120); the current version is measured on an
+RTX 3060 (Ampere, sm_86), both with CUDA 13.4 on Linux. Compilation is verified for
+sm_75 through sm_120; **this version has only been executed on the RTX 3060**
+(earlier ones on the RTX 5060), so treat other GPUs as untested rather than
+unsupported.
 
 - **Linux and Windows.** Entropy comes from `getrandom(2)` on Linux and
   `BCryptGenRandom` on Windows; memory locking uses `mlock` / `VirtualLock`. macOS
@@ -158,15 +162,21 @@ on that one card**, so treat other GPUs as untested rather than unsupported.
   used, and `make` targets whatever card you have. Note that CUDA 13 dropped
   Maxwell, Pascal and Volta (sm_50–sm_70); those need CUDA 12.x. Blackwell
   (sm_120) needs CUDA 12.8 or newer.
-- **About 1.5 GB of VRAM** on a 30-SM GPU. Each thread holds two `BINV_N`-entry
-  arrays in local memory (~32 KB), and the driver reserves that for every thread
-  slot the device can hold — so the requirement scales with SM count, not with the
-  launch size. On a card with little memory, build with `-DBINV_N=128` to cut it to
-  roughly a third (at some cost in speed). If the allocation fails you get a clear
-  CUDA error, not silent corruption.
-- **The tuning is specific to this card.** `BINV_N=384`, 3 blocks/SM and 16 896
-  keys per thread were picked by measurement on an RTX 5060. On a different GPU,
-  re-sweep them with `--bench` — see the knobs listed under Performance.
+- **About 2.1 GB of VRAM** on the 28-SM RTX 3060. Each thread holds three
+  `GROUP_NP`-entry arrays in local memory (~50 KB at `GROUP_NP=512`), and the
+  driver reserves that for every thread slot the device can hold (1536 per SM on
+  Ampere) — so the requirement scales with SM count, not with the launch size. On
+  a card with little memory, build with `-DGROUP_NP=256` to halve it, for about 3%
+  less speed on the RTX 3060. If the card cannot hold it, the program stops with
+  how much it needed and the `-DGROUP_NP` to rebuild with, not silent corruption.
+- **What adapts to the GPU and what does not.** At run time, the grid is six full
+  waves of the GPU it runs on, and the groups per thread are calibrated over the
+  first few launches so that a launch takes ~1.75 s — or ~0.9 s on a GPU with a
+  kernel time limit, i.e. one driving a display (Windows kills kernels after 2 s by
+  default). `GROUP_NP=512` and 3 blocks/SM are fixed at compile time — the first
+  sizes per-thread arrays, the second sets the register budget — and were chosen by
+  measurement on the RTX 3060. On a different GPU, re-sweep them with `--bench`;
+  see the knobs listed under Performance.
 
 ## Correctness checks
 
@@ -174,12 +184,14 @@ Three self-tests run at every startup, all of them fatal on failure:
 
 1. Scalar 1 maps to the Ed25519 base point.
 2. RFC 8032 test vector 1 reproduces the published public key.
-3. **Differential test of the search itself.** For a random scalar `s`, the
-   incremental chain and batch inversion produce all `BINV_N` affine y-coordinates,
-   and a second kernel independently recomputes `s + 8i` for every `i` with full
-   double-and-add scalar multiplication. Every value must agree. This is what
-   catches a bug in the fast path, which would otherwise show up only as a search
-   that silently finds fewer addresses than it should.
+3. **Differential test of the search itself.** For a random scalar `s`, three
+   whole groups of the search — the paired additions, the two steps between group
+   centres and the batch inversions — produce 3 075 affine y-coordinates (at
+   `GROUP_NP=512`), and a second kernel independently recomputes `s + 8i` for every
+   `i` with full double-and-add scalar multiplication. Every value must agree, and
+   so must the prefix-test word computed from each. This is what catches a bug in
+   the fast path, which would otherwise show up only as a search that silently
+   finds fewer addresses than it should.
 
 Beyond startup, every candidate is re-derived from its final scalar by full
 double-and-add and cross-checked against the incremental chain before it is
@@ -219,40 +231,87 @@ too loose.
 
 ## How it works
 
-Each GPU thread draws one seed, does **one** full scalar multiplication to get a
-starting point, and then walks the curve in steps of `8 × BasePoint`. Points are
-processed in groups of `BINV_N`; each group needs exactly one field inversion.
+Each GPU thread draws one seed and does **one** full scalar multiplication to get a
+starting point `C`, in affine coordinates. It then covers the scalars around it in
+*groups*: `C` itself and `C ± Qᵢ` for `Qᵢ = 8i·B`, `i = 1…GROUP_NP`, taken from a
+table built once at startup. Each group of `2·GROUP_NP + 1` keys needs exactly one
+field inversion, and its last step moves `C` forward by `8·(2·GROUP_NP + 1)·B` to
+the next group. Every step is a multiple of 8, so every scalar stays clamped.
 
-Three things make the inner loop cheap:
+Four things make the inner loop cheap:
 
-**A cached affine step.** The step point is precomputed once as `(y−x, y+x, 2d·xy)`
-with `Z = 1`, so the mixed addition needs 3 multiplies instead of 5 — with `Z = 1`
-the term `D = 2·Z_p·Z_q` becomes a free doubling of `Z_p`. With the 4 multiplies
-that convert back to extended coordinates, the step is 7 multiplies, the known
-optimum for mixed addition on `a = −1` twisted Edwards (madd-2008-hwcd-3).
-
-**Montgomery's trick fused into the chain.** Rather than storing `Y`, `Z` and the
-running products separately, the forward pass stores `W_j = Y_j · prefix_{j−1}`
-alongside `Z_j`, where `prefix_j = Z_0·…·Z_j`. The backward pass is then
+**Paired affine additions.** On `a = −1` twisted Edwards, with
+`k = d·x_C·y_C·xᵢ·yᵢ`,
 
 ```
-y_k = W_k · inv        (inv = 1/prefix_k on entry)
-inv = inv · Z_k        (leaves 1/prefix_{k-1} for the next step)
+y(C + Qᵢ) = (y_C·yᵢ + x_C·xᵢ) / (1 − k)
+y(C − Qᵢ) = (y_C·yᵢ − x_C·xᵢ) / (1 + k)
 ```
 
-because `W_k / prefix_k = Y_k · prefix_{k−1} / prefix_k = Y_k / Z_k`. That folds the
-forward product into values already being stored: **two** local arrays instead of
-four, and 160 bytes of local memory traffic per key instead of ~400, at the same
-four multiplies per key.
+so the two keys of a pair share their three products (`d·xᵢ·yᵢ` is in the table,
+`x_C·y_C` is computed once per group), and `x` is never needed. The Ed25519
+addition law is complete — `d` is not a square — so neither denominator can
+vanish. This is the trick secp256k1 vanity searchers use to compute `P + iG` and
+`P − iG` together, applied to Edwards y-coordinates. The step to the next centre
+needs `x` as well, and rides along in the same batch as two more quotients.
+
+**Montgomery's trick fused into the forward pass.** Rather than storing the
+denominators and their running products separately, the forward pass stores
+`W_j = num_j · prefix_{j−1}`, where `prefix_j` is the product of the first `j`
+denominators. The backward pass is then
+
+```
+y_j = W_j · inv        (inv = 1/prefix_j on entry)
+inv = inv · den_j      (leaves 1/prefix_{j-1} for the next step)
+```
+
+because `W_j / prefix_j = num_j / den_j`. Each pair stores `W₊`, `W₋` and `k` —
+both denominators are rebuilt from `k` for free — so 48 bytes of local memory per
+key.
+
+**Radix 2³² with hardware carries in the search loop.** The loop works on eight
+full 32-bit limbs (`fe25519_32.cuh`): a product is 64 `mad.lo.cc` / `madc.hi.cc`
+pairs, which `ptxas` fuses into one `IMAD.WIDE.U32.X` each, and the carries ride
+the hardware carry flag instead of being shifted and masked out of 64-bit
+accumulators. Products whose word position is odd go to a second accumulator one
+word lower, so that every 64-bit product lands in an aligned register pair;
+misaligned pairs had cost a `MOV` per word. Reduction uses 2²⁵⁶ ≡ 38 and
+2²⁵⁵ ≡ 19 and leaves every product below 2²⁵⁵ + 1 501. A multiply is ~145
+instructions, against ~255 for the 10-limb one in the same micro-benchmark. The
+algorithm and every carry bound were checked word for word against a bit-exact
+model on 220 000 inputs, and on the GPU against the 10-limb arithmetic on 13 M.
+
+The one inversion per group runs in radix 2³² too, with a dedicated square: each
+cross product once, doubled by a carry-free funnel shift, plus the eight limb
+squares — 36 products instead of 64, ~132 instructions. Its chains are generated
+from the same description as a bit-exact model that checked them on 400 000
+inputs; on the GPU it matched the 10-limb square on 13 M inputs and the 10-limb
+inversion on 65 536.
+
+**The 10-limb arithmetic everywhere else.** Scalar multiplication and the
+candidate path keep ref10's 10 limbs of 25.5 bits, converted at the boundaries
+(once per table entry and per thread start). Keeping them independent of the
+search arithmetic is deliberate: the startup differential test and the candidate
+re-derivation check one implementation against the other. A
+10-limb product is 100 signed 32×32→64 multiply-adds, one `IMAD.WIDE` each, with
+the 19× and 2× pre-multiplied operands as `int32`. That needs ref10's rounding
+carries (centred limbs), because the projective formulas widen coordinates. LLVM
+rewrites `sext(19·g)` as `19·sext(g)` and loses the 32-bit pattern whenever an
+operand is an earlier product still in registers, so the products are pinned with
+PTX `mul.wide.s32` / `mad.wide.s32`. Squarings use a dedicated 55-product routine.
 
 **No base32 in the hot loop.** The address is base32 taken MSB-first over the byte
 stream, so address character *i* occupies bit positions `[5i, 5i+5)` of the public
-key. Packing the low 8 bytes of the y-coordinate into one big-endian word turns a
-prefix test of up to 12 characters into a single masked 64-bit compare — no
-encoding, no per-character loop, and no 57-byte buffer per key. Only the x-sign bit
-and the checksum need more, and neither affects the first 49 characters, so `x` is
-never computed at all until a candidate hits: the sign bit lands at stream position
-`31·8 = 248`, inside character 49, and the checksum starts at character 51.
+key, and characters 0–11 lie in its first 8 bytes. In radix 2³² those are simply
+the two low limbs of `y`, exact unless `y ≥ p` — the multiply leaves `y` below
+2²⁵⁵ + 1 501, so that has probability about 2⁻²⁴⁴ and would only skip a key. The
+prefix mask and target are byte-swapped
+once on the host, so a prefix test of up to 12 characters is a single masked 64-bit
+compare on that word — no reduction, no encoding, no per-character loop. Only the
+x-sign bit and the checksum need more, and neither affects the first 49
+characters, so `x` is never computed at all until a candidate hits: the sign bit
+lands at stream position `31·8 = 248`, inside character 49, and the checksum starts
+at character 51.
 
 Longer prefixes still work — anything past the 12-character window is checked on the
 (rare) candidate path, which recomputes the full public key, checksum and address.
@@ -261,36 +320,44 @@ Cost per key, in field multiplies:
 
 | Step | Multiplies |
 |------|-----------|
-| `ge_madd` (cached affine step) | 3 |
-| `ge_p1p1_to_p3` | 4 |
-| `W_j` and running product | 2 |
-| `y_k` and inverse update | 2 |
-| `fe_invert`, amortised over `BINV_N = 384` | 0.7 |
-| **total** | **~11.7** |
+| three products shared by each pair | 1.5 |
+| `W` and running product (two per pair) | 2 |
+| `y` and inverse update (two per pair) | 2 |
+| `fe_invert` and the centre step, amortised over 1 025 keys | ~0.2 |
+| **total** | **~5.7** |
+
+against ~11.7 for the previous projective chain (7 for the mixed addition alone),
+and each multiply is now also ~40% cheaper.
 
 ## Performance
 
-RTX 5060 (Blackwell GB206, sm_120), 512 blocks × 128 threads, `BINV_N = 384`,
-16 896 keys per thread per launch:
+RTX 3060 12 GB (Ampere GA106, sm_86, 28 SMs), CUDA 13.4, 504 blocks × 128 threads,
+`GROUP_NP = 512`, groups per thread sized automatically (68 on this card, ~1.75 s
+per launch):
 
 | Metric | Value |
 |--------|-------|
-| Sustained | 917 M keys/s |
-| Single launch | ~940 M keys/s |
+| Sustained (60 s search) | 2.63 G keys/s |
+| Single launch (`--bench`) | ~2.63 G keys/s |
 
-Expected attempts for an *n*-character prefix is 32ⁿ:
+The previous version, measured the same way on the same card: 590 M keys/s
+sustained. `nvidia-smi` read 170 W, the card's power limit, during a search.
+
+Expected attempts for an *n*-character prefix is 32ⁿ; at 2.63 G keys/s:
 
 | Prefix | Expected time |
 |--------|---------------|
-| 4 chars | 1 ms |
-| 5 chars | 37 ms |
-| 6 chars | 1.2 s |
-| 7 chars | 38 s |
-| 8 chars | 20 min |
-| 9 chars | 11 h |
-| 10 chars | 14 days |
+| 4 chars | 0.4 ms |
+| 5 chars | 13 ms |
+| 6 chars | 0.4 s |
+| 7 chars | 13 s |
+| 8 chars | 7.0 min |
+| 9 chars | 3.7 h |
+| 10 chars | 4.9 days |
 
 ### How it got here
+
+On the RTX 5060, from this project's earlier development:
 
 | Step | Technique | Keys/s |
 |------|-----------|--------|
@@ -299,27 +366,69 @@ Expected attempts for an *n*-character prefix is 32ⁿ:
 | + batch inversion, N=4 | Montgomery's trick | ~157 M |
 | + register tuning | `__noinline__` on heavy callees, `unroll 1` on the save loops | ~172 M |
 | + N=256 | amortise `fe_invert` further | 617 M |
-| + cached affine step, fused prefix product, masked prefix test | the three above, measured together at the old N=256 tuning | ~840 M |
+| + cached affine step, fused prefix product, masked prefix test | measured together at the old N=256 tuning | ~840 M |
 | + retuned: N=384, 3 blocks/SM, 16 896 keys/thread | | **917 M** |
 
-The first five rows are from this project's earlier development. The last two were
-measured with `--bench` against that 617 M/s build, which re-measures at 643–647 M/s
-once the GPU is warm — the fairer comparison, making the current figure about 1.42×.
+On the RTX 3060, each row measured with `--bench` on top of the one before:
 
-The remaining per-key cost is close to the floor for this approach: 7 of the ~11.7
-multiplies are the mixed addition itself, which is provably minimal, and the
-inversion is already amortised to 0.7. Local memory traffic at 917 M keys/s is
-~147 GB/s of the card's ~448 GB/s, so the kernel is instruction-bound rather than
-bandwidth-bound.
+| Step | Keys/s |
+|------|--------|
+| previous version (the 917 M build above) | 588 M |
+| + grid sized to whole waves (504 blocks, not 512) | 600 M |
+| + `int32` pre-multiplied operands, rounding carries, dedicated squaring | 809 M |
+| + paired affine additions, `GROUP_NP = 256` | 1 038 M |
+| + `GROUP_NP = 512` | ~1 085 M |
+| + products pinned to `IMAD.WIDE` in PTX | ~1 660 M |
+| + floor carries in the hot loop | ~1 760 M |
+| + prefix word straight from the limbs | ~1 780 M |
+| + 68 groups per launch instead of 17 (amortises the per-thread setup) | ~1 875 M |
+| + search loop in radix 2³² with hardware carries | ~2 590 M |
+| + groups per launch sized at run time (no change on this card) | ~2 590 M |
+| + per-group inversion in radix 2³², with a dedicated square | **~2 630 M** |
+
+The gains depend on the order: pinning the products pays off here because the
+paired-addition loop feeds products straight into the next multiply, which is
+where the compiler had been losing the 32-bit pattern.
+
+Where the time went, from Nsight Compute before the last four rows: the kernel
+is latency-bound, not bandwidth-bound — DRAM throughput is 46%, while 168
+registers per thread allow only 12 warps per SM (25% occupancy) and the schedulers
+find a ready warp 45% of the time. `ptxas` also splits each multiply's `mad.wide`
+chains into pairs of `IMAD.WIDE` joined by three-input adds, to shorten their
+latency; with the carry chain, 64-bit adds are about 110 of `fe_mul`'s ~290
+instructions.
+
+Tried and dropped:
+
+- **Carrying all ten limbs in parallel** (two passes instead of the 12-step
+  serial chain) to shorten that latency: 9% more instructions in the hot loop and
+  5% slower — `ptxas` already overlaps the serial chain with independent work.
+- **More warps per SM.** Registers are split across the SM's four schedulers, so
+  the only steps are 12 warps at 168 registers and 16 at 128. At 128 the hot loops
+  themselves spill (the backward loop's local-memory operations go from 41 to 100
+  per iteration), at ~1 550 M keys/s with any block shape. Moving the per-thread
+  setup into its own kernel would not change that, so it was not built.
+- **Fewer, longer-running threads.** One full wave fills the GPU, so one wave with
+  six times the groups (same keys per launch) should pay the per-thread setup six
+  times less. It was 3.6% slower: with a single wave every block runs the same
+  phase at the same time (all inverting, then all storing, then all loading). Three
+  waves were 1% slower, twelve 1.2% and twenty-four 3%, so six it is.
 
 Tuning knobs can be overridden at compile time without editing the source:
-`BINV_N`, `INNER_BATCH`, `BLOCKS`, `THREADS_PER_BLOCK`, `MIN_BLOCKS_PER_SM`,
-`FAST_CHARS`. For example `nvcc -DBINV_N=256 ...`.
+`GROUP_NP`, `GROUPS` (0, the default, sizes it at run time), `TARGET_LAUNCH_MS`
+(1750) and `WATCHDOG_LAUNCH_MS` (900) for that sizing, `BLOCKS` (0, the default,
+sizes the grid at run time), `WAVES`, `THREADS_PER_BLOCK`, `MIN_BLOCKS_PER_SM`,
+`FAST_CHARS`. For example `make -B NVCCFLAGS=-DGROUP_NP=256` (`-B` forces the
+rebuild, since make does not notice changed flags), or `nvcc -DGROUP_NP=256 ...`
+on Windows.
 
 ## Comparison with mkp224o
 
+These measurements are of the previous version (917 M keys/s), on the RTX 5060
+machine; the current version has not been compared on it.
+
 [mkp224o](https://github.com/cathugger/mkp224o) is the standard CPU vanity
-generator. Measured on this machine (commit `5172c0f`, 2024-02-15) against an
+generator. Measured on that machine (commit `5172c0f`, 2024-02-15) against an
 AMD Ryzen 7 5700X (8 cores / 16 threads), built `-O3 -march=native` with
 `--enable-intfilter --enable-binsearch`:
 
@@ -366,10 +475,13 @@ comparison is claimed.
 
 - Curve: **Ed25519** (twisted Edwards, `a = -1`, `d = -121665/121666 mod p`,
   `p = 2²⁵⁵ − 19`)
-- Field arithmetic: 10-limb 25.5-bit representation (ref10 style). All limb products
-  accumulate in 64-bit, which leaves room for the limb widening the addition formula
-  introduces; the bound is worked out in the comment above `ge_madd` and the cached
-  step constants are canonicalised so it holds.
+- Field arithmetic: radix 2³² with hardware carry chains in the search loop and
+  its per-group inversion (`fe25519_32.cuh`; carry bounds in the comments above
+  `fe32_mul` and `fe32_sq`), and the 10-limb 25.5-bit ref10 representation for
+  scalar multiplication and the candidate path. There, products are signed 32×32→64
+  with the 19× and 2× factors pre-multiplied into `int32` operands, accumulated in
+  64-bit; the limb widths that keep those operands inside `int32` are worked out
+  at the top of `fe25519.cuh` and above `ge_p1p1_to_p3`.
 - Key derivation: `SHA-512(seed)[0:32]`, clamped per RFC 8032 §5.1.5.
 - Onion address: `base32(pubkey ‖ sha3_256(".onion checksum" ‖ pubkey ‖ 0x03)[0:2] ‖ 0x03)`
 
