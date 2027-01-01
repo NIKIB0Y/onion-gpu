@@ -1,3 +1,35 @@
+**3.7× faster than v1.0.0 on an RTX 5060 and 4.5× on an RTX 3060**, thanks to
+[@martinboca](https://github.com/martinboca), who rewrote the search in
+[#1](https://github.com/NIKIB0Y/onion-gpu/pull/1).
+
+| GPU | v1.0.0 | v1.1.0 |
+|-----|--------|--------|
+| RTX 5060 | 909 M keys/s | **3.40 G keys/s** |
+| RTX 3060 12 GB (measured by @martinboca, `GROUP_NP=512`) | 590 M keys/s | **2.63 G keys/s** |
+
+An 8-character prefix now takes about 5.4 minutes on average on an RTX 5060, down from
+about 20.
+
+### What changed
+
+- **Faster search:** keys are computed in pairs around a shared point, with new 32-bit
+  field arithmetic that uses the GPU's hardware carries.
+- **Adapts to your GPU:** the amount of work per launch is sized automatically, with
+  shorter launches (~0.9 s) on a GPU that drives a display.
+- **Less memory:** about 1.3 GB of VRAM on an RTX 5060, down from 1.6 GB.
+- **Clearer errors:** if the GPU has too little memory, the program says how much it
+  needed and how to rebuild it.
+- **Stronger self-test:** the startup check now covers 1,539 consecutive keys instead
+  of 768.
+- **Building from source:** the `BINV_N` and `INNER_BATCH` options are replaced by
+  `GROUP_NP` and `GROUPS`, and `make` accepts extra options through `NVCCFLAGS`. See
+  Tuning in the README.
+
+Key generation still draws from the operating system's random number generator, and the
+key file format is unchanged. Keys made with v1.0.0 remain valid.
+
+## Downloads
+
 Pre-built binaries. Both statically link the CUDA runtime, so **you do not need the
 CUDA toolkit** — only an NVIDIA driver.
 

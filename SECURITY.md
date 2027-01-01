@@ -16,8 +16,8 @@ Every run, before searching:
 
 - scalar 1 maps to the Ed25519 base point;
 - RFC 8032 test vector 1 reproduces the published public key;
-- the incremental chain and batch inversion are compared against full
-  double-and-add scalar multiplication over 768 consecutive keys.
+- the paired additions and batch inversions of the search are compared against full
+  double-and-add scalar multiplication over 1,539 consecutive keys.
 
 All three are fatal on failure. Every candidate is additionally re-derived from its
 final scalar by full scalar multiplication and cross-checked against the incremental

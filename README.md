@@ -7,11 +7,10 @@ GPU-accelerated Tor v3 vanity `.onion` address generator using CUDA.
 Generates Ed25519 key pairs on the GPU, computes the v3 onion address for each, and
 stops when it finds addresses starting with a chosen prefix.
 
-Measured on an RTX 3060 12 GB (Ampere GA106, sm_86): **2.63 G keys/s** sustained,
-4.5× the previous version on the same card. That previous version measured
-917 M keys/s on an RTX 5060 — about 16× mkp224o on a Ryzen 7 5700X, [measured on
-that machine](#comparison-with-mkp224o); the RTX 5060 has not been re-measured with
-this version.
+Measured on an RTX 5060 (Blackwell GB206, sm_120): **3.40 G keys/s** sustained —
+3.7× v1.0.0 on the same card, and about 60× mkp224o on a Ryzen 7 5700X, [measured on
+the same machine](#comparison-with-mkp224o). An RTX 3060 12 GB (Ampere GA106, sm_86)
+reaches 2.63 G keys/s, 4.5× v1.0.0.
 
 Needs an NVIDIA GPU, the CUDA toolkit, and Linux.
 
@@ -148,11 +147,10 @@ GPU rather than only the one in the build machine.
 
 ## Compatibility
 
-Developed on an RTX 5060 (Blackwell, sm_120); the current version is measured on an
-RTX 3060 (Ampere, sm_86), both with CUDA 13.4 on Linux. Compilation is verified for
-sm_75 through sm_120; **this version has only been executed on the RTX 3060**
-(earlier ones on the RTX 5060), so treat other GPUs as untested rather than
-unsupported.
+Developed on an RTX 5060 (Blackwell, sm_120) and an RTX 3060 (Ampere, sm_86), with
+CUDA 13.4 and 13.5 on Linux. Compilation is verified for sm_75 through sm_120;
+**execution has only been tested on those two cards**, so treat other GPUs as
+untested rather than unsupported.
 
 - **Linux and Windows.** Entropy comes from `getrandom(2)` on Linux and
   `BCryptGenRandom` on Windows; memory locking uses `mlock` / `VirtualLock`. macOS
@@ -162,21 +160,21 @@ unsupported.
   used, and `make` targets whatever card you have. Note that CUDA 13 dropped
   Maxwell, Pascal and Volta (sm_50–sm_70); those need CUDA 12.x. Blackwell
   (sm_120) needs CUDA 12.8 or newer.
-- **About 2.1 GB of VRAM** on the 28-SM RTX 3060. Each thread holds three
-  `GROUP_NP`-entry arrays in local memory (~50 KB at `GROUP_NP=512`), and the
-  driver reserves that for every thread slot the device can hold (1536 per SM on
-  Ampere) — so the requirement scales with SM count, not with the launch size. On
-  a card with little memory, build with `-DGROUP_NP=256` to halve it, for about 3%
-  less speed on the RTX 3060. If the card cannot hold it, the program stops with
-  how much it needed and the `-DGROUP_NP` to rebuild with, not silent corruption.
+- **About 1.3 GB of VRAM** on the 30-SM RTX 5060. Each thread holds three
+  `GROUP_NP`-entry arrays in local memory (~26 KB at the default `GROUP_NP=256`),
+  and the driver reserves that for every thread slot the device can hold (1536 per
+  SM on both cards) — so the requirement scales with SM count, not with the launch
+  size. On a card with little memory, build with `-DGROUP_NP=128` to halve it, for
+  about 3% less speed on the RTX 5060. If the card cannot hold it, the program stops
+  with how much it needed and the `-DGROUP_NP` to rebuild with, not silent
+  corruption.
 - **What adapts to the GPU and what does not.** At run time, the grid is six full
   waves of the GPU it runs on, and the groups per thread are calibrated over the
   first few launches so that a launch takes ~1.75 s — or ~0.9 s on a GPU with a
   kernel time limit, i.e. one driving a display (Windows kills kernels after 2 s by
-  default). `GROUP_NP=512` and 3 blocks/SM are fixed at compile time — the first
-  sizes per-thread arrays, the second sets the register budget — and were chosen by
-  measurement on the RTX 3060. On a different GPU, re-sweep them with `--bench`;
-  see the knobs listed under Performance.
+  default). `GROUP_NP=256` and 3 blocks/SM are fixed at compile time — the first
+  sizes per-thread arrays, the second sets the register budget. The best values
+  differ between cards: see [Tuning](#tuning).
 
 ## Correctness checks
 
@@ -186,8 +184,8 @@ Three self-tests run at every startup, all of them fatal on failure:
 2. RFC 8032 test vector 1 reproduces the published public key.
 3. **Differential test of the search itself.** For a random scalar `s`, three
    whole groups of the search — the paired additions, the two steps between group
-   centres and the batch inversions — produce 3 075 affine y-coordinates (at
-   `GROUP_NP=512`), and a second kernel independently recomputes `s + 8i` for every
+   centres and the batch inversions — produce 1 539 affine y-coordinates (at
+   `GROUP_NP=256`), and a second kernel independently recomputes `s + 8i` for every
    `i` with full double-and-add scalar multiplication. Every value must agree, and
    so must the prefix-test word computed from each. This is what catches a bug in
    the fast path, which would otherwise show up only as a search that silently
@@ -279,7 +277,9 @@ misaligned pairs had cost a `MOV` per word. Reduction uses 2²⁵⁶ ≡ 38 and
 2²⁵⁵ ≡ 19 and leaves every product below 2²⁵⁵ + 1 501. A multiply is ~145
 instructions, against ~255 for the 10-limb one in the same micro-benchmark. The
 algorithm and every carry bound were checked word for word against a bit-exact
-model on 220 000 inputs, and on the GPU against the 10-limb arithmetic on 13 M.
+model on 220 000 inputs, and on the GPU against the 10-limb arithmetic on 13 M. A
+second, independent check translated the PTX to C++ with an explicit carry flag and
+compared 300 000 input pairs with Python integers: no mismatch and no lost carry.
 
 The one inversion per group runs in radix 2³² too, with a dedicated square: each
 cross product once, doubled by a carry-free funnel shift, plus the eight limb
@@ -323,41 +323,49 @@ Cost per key, in field multiplies:
 | three products shared by each pair | 1.5 |
 | `W` and running product (two per pair) | 2 |
 | `y` and inverse update (two per pair) | 2 |
-| `fe_invert` and the centre step, amortised over 1 025 keys | ~0.2 |
-| **total** | **~5.7** |
+| `fe32_invert` and the centre step, amortised over 513 keys | ~0.5 |
+| **total** | **~6.0** |
 
 against ~11.7 for the previous projective chain (7 for the mixed addition alone),
 and each multiply is now also ~40% cheaper.
 
 ## Performance
 
-RTX 3060 12 GB (Ampere GA106, sm_86, 28 SMs), CUDA 13.4, 504 blocks × 128 threads,
-`GROUP_NP = 512`, groups per thread sized automatically (68 on this card, ~1.75 s
-per launch):
+| | RTX 5060 | RTX 3060 12 GB |
+|--|----------|----------------|
+| Architecture | Blackwell GB206, sm_120, 30 SMs | Ampere GA106, sm_86, 28 SMs |
+| v1.0.0, sustained | 909 M keys/s | 590 M keys/s |
+| **v1.1.0, sustained (60 s search)** | **3.40 G keys/s** | **2.63 G keys/s** |
+| v1.1.0, single launch (`--bench`) | 3.32 G keys/s | ~2.63 G keys/s |
+| Speed-up | 3.7× | 4.5× |
+| Grid | 540 blocks × 128 threads | 504 blocks × 128 threads |
+| `GROUP_NP` | 256 (default) | 512 |
+| Groups per thread, sized automatically | 84 | 68 |
+| Launch duration | ~0.9 s (drives a display) | ~1.75 s |
+| VRAM | ~1.3 GB | ~2.1 GB |
+| Power during a search | 145 W (the card's limit) | 170 W (the card's limit) |
+| Toolkit | CUDA 13.5 | CUDA 13.4 |
 
-| Metric | Value |
-|--------|-------|
-| Sustained (60 s search) | 2.63 G keys/s |
-| Single launch (`--bench`) | ~2.63 G keys/s |
+The RTX 3060 was measured by [@martinboca](https://github.com/martinboca), who wrote
+this version's search; it used `GROUP_NP=512`, which was ~3% faster there than the
+default of 256. On the RTX 5060 the two are equally fast, and 256 needs half the
+memory.
 
-The previous version, measured the same way on the same card: 590 M keys/s
-sustained. `nvidia-smi` read 170 W, the card's power limit, during a search.
-
-Expected attempts for an *n*-character prefix is 32ⁿ; at 2.63 G keys/s:
+Expected attempts for an *n*-character prefix is 32ⁿ; at 3.40 G keys/s:
 
 | Prefix | Expected time |
 |--------|---------------|
-| 4 chars | 0.4 ms |
-| 5 chars | 13 ms |
-| 6 chars | 0.4 s |
-| 7 chars | 13 s |
-| 8 chars | 7.0 min |
-| 9 chars | 3.7 h |
-| 10 chars | 4.9 days |
+| 4 chars | 0.3 ms |
+| 5 chars | 10 ms |
+| 6 chars | 0.3 s |
+| 7 chars | 10 s |
+| 8 chars | 5.4 min |
+| 9 chars | 2.9 h |
+| 10 chars | 3.8 days |
 
 ### How it got here
 
-On the RTX 5060, from this project's earlier development:
+Up to v1.0.0, on the RTX 5060:
 
 | Step | Technique | Keys/s |
 |------|-----------|--------|
@@ -369,11 +377,31 @@ On the RTX 5060, from this project's earlier development:
 | + cached affine step, fused prefix product, masked prefix test | measured together at the old N=256 tuning | ~840 M |
 | + retuned: N=384, 3 blocks/SM, 16 896 keys/thread | | **917 M** |
 
-On the RTX 3060, each row measured with `--bench` on top of the one before:
+From v1.0.0 to v1.1.0, on the RTX 5060. Each row is a commit on top of the one
+before, as the mean of two 4 s searches; differences under ~2% are close to the
+noise:
 
 | Step | Keys/s |
 |------|--------|
-| previous version (the 917 M build above) | 588 M |
+| v1.0.0 | 910 M |
+| + grid sized to whole waves | 943 M |
+| + `int32` pre-multiplied operands, rounding carries | 1 257 M |
+| + dedicated squaring | 1 266 M |
+| + paired affine additions, `GROUP_NP = 512` | 1 610 M |
+| + products pinned to `IMAD.WIDE` in PTX | 2 344 M |
+| + search loop in radix 2³² with hardware carries | 3 204 M |
+| + groups per launch sized at run time | 3 273 M |
+| + per-group inversion in radix 2³², with a dedicated square | **3 345 M** |
+
+`GROUP_NP = 256` then halves the memory at the same speed (3 335 against 3 329 M,
+four runs each).
+
+The same work on the RTX 3060, each row measured with `--bench` on top of the one
+before, including two steps that were later replaced:
+
+| Step | Keys/s |
+|------|--------|
+| v1.0.0 | 588 M |
 | + grid sized to whole waves (504 blocks, not 512) | 600 M |
 | + `int32` pre-multiplied operands, rounding carries, dedicated squaring | 809 M |
 | + paired affine additions, `GROUP_NP = 256` | 1 038 M |
@@ -390,15 +418,15 @@ The gains depend on the order: pinning the products pays off here because the
 paired-addition loop feeds products straight into the next multiply, which is
 where the compiler had been losing the 32-bit pattern.
 
-Where the time went, from Nsight Compute before the last four rows: the kernel
-is latency-bound, not bandwidth-bound — DRAM throughput is 46%, while 168
+Where the time went on the RTX 3060, from Nsight Compute before the last four rows:
+the kernel is latency-bound, not bandwidth-bound — DRAM throughput is 46%, while 168
 registers per thread allow only 12 warps per SM (25% occupancy) and the schedulers
 find a ready warp 45% of the time. `ptxas` also splits each multiply's `mad.wide`
 chains into pairs of `IMAD.WIDE` joined by three-input adds, to shorten their
 latency; with the carry chain, 64-bit adds are about 110 of `fe_mul`'s ~290
 instructions.
 
-Tried and dropped:
+Tried on the RTX 3060 and dropped:
 
 - **Carrying all ten limbs in parallel** (two passes instead of the 12-step
   serial chain) to shorten that latency: 9% more instructions in the hot loop and
@@ -414,21 +442,31 @@ Tried and dropped:
   phase at the same time (all inverting, then all storing, then all loading). Three
   waves were 1% slower, twelve 1.2% and twenty-four 3%, so six it is.
 
-Tuning knobs can be overridden at compile time without editing the source:
+### Tuning
+
+The best settings depend on the card, so re-sweep them with `--bench` on yours. Two
+examples of how much they differ:
+
+- **`MIN_BLOCKS_PER_SM=4`** (16 warps per SM at 128 registers) is the setting that was
+  ~14% slower on the RTX 3060. On the RTX 5060 it is ~4% *faster* (3 427 against
+  3 302 M keys/s). The default stays at 3, which loses less on the wrong card.
+- **`WAVES`** from 1 to 24 made no difference beyond the noise on the RTX 5060.
+
+The knobs can be overridden at compile time without editing the source:
 `GROUP_NP`, `GROUPS` (0, the default, sizes it at run time), `TARGET_LAUNCH_MS`
 (1750) and `WATCHDOG_LAUNCH_MS` (900) for that sizing, `BLOCKS` (0, the default,
 sizes the grid at run time), `WAVES`, `THREADS_PER_BLOCK`, `MIN_BLOCKS_PER_SM`,
-`FAST_CHARS`. For example `make -B NVCCFLAGS=-DGROUP_NP=256` (`-B` forces the
-rebuild, since make does not notice changed flags), or `nvcc -DGROUP_NP=256 ...`
-on Windows.
+`FAST_CHARS`. For example `make -B NVCCFLAGS=-DMIN_BLOCKS_PER_SM=4` (`-B` forces
+the rebuild, since make does not notice changed flags), or
+`nvcc -DMIN_BLOCKS_PER_SM=4 ...` on Windows.
 
 ## Comparison with mkp224o
 
-These measurements are of the previous version (917 M keys/s), on the RTX 5060
-machine; the current version has not been compared on it.
+The onion-gpu figures are v1.1.0 on the RTX 5060. The mkp224o figures are from the
+same machine, measured for v1.0.0 and not re-run since.
 
 [mkp224o](https://github.com/cathugger/mkp224o) is the standard CPU vanity
-generator. Measured on that machine (commit `5172c0f`, 2024-02-15) against an
+generator. Measured on this machine (commit `5172c0f`, 2024-02-15) against an
 AMD Ryzen 7 5700X (8 cores / 16 threads), built `-O3 -march=native` with
 `--enable-intfilter --enable-binsearch`:
 
@@ -446,9 +484,9 @@ this CPU is ~56 M keys/s.
 | Implementation | Hardware | Keys/s |
 |----------------|----------|--------|
 | mkp224o, `amd64-64-24k`, 16 threads | Ryzen 7 5700X | 56 M |
-| **onion-gpu** | RTX 5060 | **917 M** |
+| **onion-gpu** | RTX 5060 | **3 398 M** |
 
-**~16× faster** on one mid-range consumer GPU.
+**~60× faster** on one mid-range consumer GPU.
 
 The two tools report the same unit. mkp224o's `calc/sec` was cross-checked against
 its own wall-clock time to find 60 five-character addresses: 55.4 M/s self-reported
@@ -462,12 +500,15 @@ wall clock, including process startup and writing every key file:
 | | Time | Implied keys/s |
 |--|------|----------------|
 | mkp224o | 36.0 s | 56 M |
-| onion-gpu | 2.18 s | 925 M |
+| onion-gpu (mean of 8 runs) | 0.84 s | 2 400 M |
 
-**16.5× on wall clock.** The 925 M/s implied here, derived purely from time-to-find,
-independently confirms the 917 M/s counter-based figure.
+**~43× on wall clock.** That is less than the sustained ratio because the search itself
+needs only ~0.6 s here; the rest is startup, the self-tests, the short calibrating
+launches and writing 180 files. The keys/s counter is checked separately by `--bench`,
+which compares matches found with matches expected: 276 784 against 277 020 over two
+runs with two-character prefixes.
 
-The GPU drew 143 W during the search. CPU package power could not be read
+The GPU drew 145 W during a search. CPU package power could not be read
 (`intel-rapl` energy counters need root on this kernel), so no keys-per-joule
 comparison is claimed.
 
@@ -491,9 +532,13 @@ MIT — see [LICENSE](LICENSE).
 
 ## Acknowledgements
 
-- The field arithmetic follows the 10-limb `ref10` representation from Daniel J.
+- The setup and candidate-path field arithmetic follows the 10-limb `ref10` representation from Daniel J.
   Bernstein's Ed25519 reference implementation (SUPERCOP, public domain).
 - [mkp224o](https://github.com/cathugger/mkp224o) by cathugger is the established
   CPU implementation, and the reference this project is measured against. No code
   is shared with it.
+- [@martinboca](https://github.com/martinboca) wrote the search that makes v1.1.0
+  3.7–4.5× faster: the paired affine additions, the radix-2³² field arithmetic and the
+  automatic launch sizing
+  ([#1](https://github.com/NIKIB0Y/onion-gpu/pull/1)).
 - Security reporting and known limitations: [SECURITY.md](SECURITY.md).
